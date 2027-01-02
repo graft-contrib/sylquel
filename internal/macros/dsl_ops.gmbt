@@ -1,0 +1,488 @@
+///|
+/// Internal compile-time declaration elaborators for `sylquel/dsl` and `sylquel/dynamic`.
+/// Emits nominal `.mbt` functions and methods with zero runtime dependency on `graft`.
+
+///|
+/// Emits typed comparison operators for `TypedCol` and `Expr` from
+/// `name:BinaryOp:col_flag` entries (`col_flag` is `col` to also emit `*_col`/`*_opt`, or `-`).
+#graft.decl_elab("sql_cmp_ops")
+pub fn elab_sql_cmp_ops(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (entries, span) = decl_csv_entries(site, "sql_cmp_ops")
+  if entries.is_empty() {
+    fail_decl("sql_cmp_ops requires name:BinaryOp:col_flag entries", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let to_sql_tr = exec_sym("ToSql")
+  let ast_binary = ast_sym("Binary")
+  let ast_param = ast_sym("Param")
+  for entry in entries {
+    let parts = split_colon_parts(entry, 3, "sql_cmp_ops", span)
+    let name = parts[0]
+    let op_id = @elab.Ident::raw(parts[1])
+    let col_flag = parts[2]
+    let name_id = @elab.Ident::raw(name)
+    let name_val_id = @elab.Ident::raw("\{name}_val")
+    let name_col_id = @elab.Ident::raw("\{name}_col")
+    let name_opt_id = @elab.Ident::raw("\{name}_opt")
+    let name_expr_id = @elab.Ident::raw("\{name}_expr")
+    items.push(
+      @graft.quote! {
+        pub fn[T : $to_sql_tr] TypedCol::$name_val_id(
+          self : TypedCol[T],
+          v : T,
+        ) -> Expr[Bool, Col] {
+          Expr::from_ast($ast_binary(self.to_ast(), $op_id, $ast_param(v.to_sql())), Col::{ })
+        }
+      },
+    )
+    if col_flag == "col" {
+      items.push(
+        @graft.quote! {
+          pub fn[T] TypedCol::$name_col_id(
+            self : TypedCol[T],
+            other : TypedCol[T],
+          ) -> Expr[Bool, Col] {
+            Expr::from_ast($ast_binary(self.to_ast(), $op_id, other.to_ast()), Col::{ })
+          }
+        },
+      )
+      let opt_doc = @elab.Quote::doc(
+        "Comparison between a non-null column and a `LEFT JOIN` nullable column.",
+      )
+      items.push(
+        @graft.quote! {
+          $opt_doc
+          pub fn[T] TypedCol::$name_opt_id(
+            self : TypedCol[T],
+            other : TypedCol[T?],
+          ) -> Expr[Bool, Col] {
+            Expr::from_ast($ast_binary(self.to_ast(), $op_id, other.to_ast()), Col::{ })
+          }
+        },
+      )
+    }
+    items.push(
+      @graft.quote! {
+        pub fn[T, K] TypedCol::$name_expr_id(
+          self : TypedCol[T],
+          other : Expr[T, K],
+        ) -> Expr[Bool, Combined[Col, K]] {
+          self.expr().$name_id(other)
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub fn[T, K1, K2] Expr::$name_id(
+          self : Expr[T, K1],
+          other : Expr[T, K2],
+        ) -> Expr[Bool, Combined[K1, K2]] {
+          Expr::from_ast(
+            $ast_binary(self.ast, $op_id, other.ast),
+            { left: self.kind, right: other.kind },
+          )
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub fn[T : $to_sql_tr, K] Expr::$name_val_id(
+          self : Expr[T, K],
+          v : T,
+        ) -> Expr[Bool, K] {
+          Expr::from_ast($ast_binary(self.ast, $op_id, $ast_param(v.to_sql())), self.kind)
+        }
+      },
+    )
+  }
+  finish_items(items, "sql_cmp_ops(\{entries.length()})")
+}
+
+///|
+/// Emits binary arithmetic methods on `Expr` from `name:BinaryOp` entries.
+#graft.decl_elab("sql_arith_ops")
+pub fn elab_sql_arith_ops(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (entries, span) = decl_csv_entries(site, "sql_arith_ops")
+  if entries.is_empty() {
+    fail_decl("sql_arith_ops requires name:BinaryOp entries", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let ast_binary = ast_sym("Binary")
+  for entry in entries {
+    guard split_pair(entry, ":") is Some(pair) else {
+      fail_decl("sql_arith_ops expected 'name:BinaryOp', got '\{entry}'", span)
+    }
+    let name_id = @elab.Ident::raw(pair.left)
+    let op_id = @elab.Ident::raw(pair.right)
+    items.push(
+      @graft.quote! {
+        pub fn[T, K1, K2] Expr::$name_id(
+          self : Expr[T, K1],
+          other : Expr[T, K2],
+        ) -> Expr[T, Combined[K1, K2]] {
+          Expr::from_ast(
+            $ast_binary(self.ast, $op_id, other.ast),
+            { left: self.kind, right: other.kind },
+          )
+        }
+      },
+    )
+  }
+  finish_items(items, "sql_arith_ops(\{entries.length()})")
+}
+
+///|
+/// Emits aggregate functions (`<name>`, `<name>_opt`) and `TypedCol` forwarders
+/// from `name:SQL_NAME:RetType` entries.
+#graft.decl_elab("sql_agg_ops")
+pub fn elab_sql_agg_ops(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (entries, span) = decl_csv_entries(site, "sql_agg_ops")
+  if entries.is_empty() {
+    fail_decl("sql_agg_ops requires name:SQL_NAME:RetType entries", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let ast_func = ast_sym("Func")
+  for entry in entries {
+    let parts = split_colon_parts(entry, 3, "sql_agg_ops", span)
+    let name_id = @elab.Ident::raw(parts[0])
+    let name_opt_id = @elab.Ident::raw("\{parts[0]}_opt")
+    let sql_name = parts[1]
+    let sql_name_lit = @elab.Lit::str(sql_name)
+    let ret_ty = parts[2]
+    let ret_stx = type_syntax(ret_ty)
+    let doc1 = @elab.Quote::doc(
+      "`\{sql_name}(expr)` — requires `K : Filterable`, rejecting nested aggregates at compile time.",
+    )
+    items.push(
+      @graft.quote! {
+        $doc1
+        pub fn[T, K : Filterable] $name_id(expr : Expr[T, K]) -> Expr[$ret_stx, Agg] {
+          ignore(expr.kind.is_filterable())
+          Expr::from_ast($ast_func(name=$sql_name_lit, args=[expr.ast], distinct=false), Agg::{ })
+        }
+      },
+    )
+    let doc2 = @elab.Quote::doc(
+      "SQL-accurate nullable `\{sql_name}(expr)` returning `\{ret_ty}?` (`NULL` over empty groups).",
+    )
+    items.push(
+      @graft.quote! {
+        $doc2
+        pub fn[T, K : Filterable] $name_opt_id(expr : Expr[T, K]) -> Expr[$(ret_stx)?, Agg] {
+          ignore(expr.kind.is_filterable())
+          Expr::from_ast($ast_func(name=$sql_name_lit, args=[expr.ast], distinct=false), Agg::{ })
+        }
+      },
+    )
+    let doc3 = @elab.Quote::doc(
+      "`\{sql_name}(col)` producing an `Agg` expression directly on a `TypedCol`.",
+    )
+    items.push(
+      @graft.quote! {
+        $doc3
+        pub fn[T] TypedCol::$name_id(self : TypedCol[T]) -> Expr[$ret_stx, Agg] {
+          $name_id(self.expr())
+        }
+      },
+    )
+    let doc4 = @elab.Quote::doc(
+      "SQL-accurate nullable `\{sql_name}(col)` returning `Expr[\{ret_ty}?, Agg]`.",
+    )
+    items.push(
+      @graft.quote! {
+        $doc4
+        pub fn[T] TypedCol::$name_opt_id(self : TypedCol[T]) -> Expr[$(ret_stx)?, Agg] {
+          $name_opt_id(self.expr())
+        }
+      },
+    )
+  }
+  finish_items(items, "sql_agg_ops(\{entries.length()})")
+}
+
+///|
+/// Emits shared `returning`, `exec`, `to_query`, `fetch_all`, `fetch_one`, `fetch_opt`,
+/// and (when flagged `filter`) `filter` + `render` methods for DML query builders.
+#graft.decl_elab("sql_dml_methods")
+pub fn elab_sql_dml_methods(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (entries, span) = decl_csv_entries(site, "sql_dml_methods")
+  if entries.is_empty() {
+    fail_decl("sql_dml_methods requires QueryType:mode entries", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let ast_dialect = ast_sym("Dialect")
+  let ast_rendered = ast_sym("RenderedSql")
+  let ast_render_stmt = ast_sym("render_statement")
+  let ast_select_item = ast_sym("SelectItem")
+  let exec_executor = exec_sym("Executor")
+  let exec_error = exec_sym("ExecError")
+  let exec_from_row = exec_sym("FromRow")
+  let exec_query = exec_sym("Query")
+  for entry in entries {
+    guard split_pair(entry, ":") is Some(pair) else {
+      fail_decl(
+        "sql_dml_methods expected 'QueryType:mode', got '\{entry}'",
+        span,
+      )
+    }
+    let q_id = @elab.Ident::raw(pair.left)
+    let mode = pair.right
+    if mode == "filter" {
+      items.push(
+        @graft.quote! {
+          pub fn[K : Filterable] $q_id::filter(
+            self : $q_id,
+            cond : Expr[Bool, K],
+          ) -> $q_id {
+            ignore(cond.kind.is_filterable())
+            { ..self, where_: Some(append_filter_expr(self.where_, cond.ast)) }
+          }
+        },
+      )
+      let render_doc = @elab.Quote::doc(
+        "Renders dialect-specific parameterized SQL for this statement.",
+      )
+      items.push(
+        @graft.quote! {
+          $render_doc
+          pub fn $q_id::render(self : $q_id, dialect : $ast_dialect) -> $ast_rendered {
+            $ast_render_stmt(self.to_stmt(), dialect)
+          }
+        },
+      )
+    }
+    let ret_doc = @elab.Quote::doc(
+      "Attaches a `RETURNING` projection list to the statement.",
+    )
+    items.push(
+      @graft.quote! {
+        $ret_doc
+        pub fn $q_id::returning(
+          self : $q_id,
+          cols : Array[$ast_select_item],
+        ) -> $q_id {
+          { ..self, returning: cols }
+        }
+      },
+    )
+    let exec_doc = @elab.Quote::doc(
+      "Executes this statement against any `&@exec.Executor` (or `@exec.Session`).",
+    )
+    items.push(
+      @graft.quote! {
+        $exec_doc
+        pub fn $q_id::exec(
+          self : $q_id,
+          db : &$exec_executor,
+        ) -> UInt64 raise $exec_error {
+          db.exec_stmt(self.render(db.dialect()))
+        }
+      },
+    )
+    let tq_doc = @elab.Quote::doc(
+      "Converts a `RETURNING` statement into a typed `@exec.Query[R]`.",
+    )
+    items.push(
+      @graft.quote! {
+        $tq_doc
+        pub fn[R : $exec_from_row] $q_id::to_query(
+          self : $q_id,
+          dialect : $ast_dialect,
+        ) -> $exec_query[R] {
+          $exec_query::from_rendered_row(self.render(dialect))
+        }
+      },
+    )
+    for fetch_spec in [
+      (
+        "fetch_all",
+        "Array[R]",
+        "Executes a `RETURNING` statement and decodes all returned rows.",
+      ),
+      (
+        "fetch_one",
+        "R",
+        "Executes a `RETURNING` statement and decodes exactly one returned row.",
+      ),
+      (
+        "fetch_opt",
+        "R?",
+        "Executes a `RETURNING` statement and decodes zero or one returned row.",
+      ),
+    ] {
+      let m_id = @elab.Ident::raw(fetch_spec.0)
+      let exec_fetch = exec_sym(fetch_spec.0)
+      let ret_stx = type_syntax(fetch_spec.1)
+      let doc = @elab.Quote::doc(fetch_spec.2)
+      items.push(
+        @graft.quote! {
+          $doc
+          pub fn[R : $exec_from_row] $q_id::$m_id(
+            self : $q_id,
+            db : &$exec_executor,
+          ) -> $ret_stx raise $exec_error {
+            $exec_fetch(db, self.to_query(db.dialect()))
+          }
+        },
+      )
+    }
+  }
+  finish_items(items, "sql_dml_methods(\{entries.length()})")
+}
+
+///|
+/// Emits binary `DynExpr` operator methods from `name:BinaryOp` entries.
+#graft.decl_elab("dyn_bin_ops")
+pub fn elab_dyn_bin_ops(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (entries, span) = decl_csv_entries(site, "dyn_bin_ops")
+  if entries.is_empty() {
+    fail_decl("dyn_bin_ops requires name:BinaryOp entries", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let ast_binary = ast_sym("Binary")
+  for entry in entries {
+    guard split_pair(entry, ":") is Some(pair) else {
+      fail_decl("dyn_bin_ops expected 'name:BinaryOp', got '\{entry}'", span)
+    }
+    let name_id = @elab.Ident::raw(pair.left)
+    let op_id = @elab.Ident::raw(pair.right)
+    items.push(
+      @graft.quote! {
+        pub fn DynExpr::$name_id(self : DynExpr, other : DynExpr) -> DynExpr {
+          { inner: $ast_binary(self.inner, $op_id, other.inner) }
+        }
+      },
+    )
+  }
+  finish_items(items, "dyn_bin_ops(\{entries.length()})")
+}
+
+///|
+/// Emits aggregate constructor functions (`count`, `sum`, `avg`, `min`, `max`)
+/// for `DynExpr` from `name:SQL_NAME` entries.
+#graft.decl_elab("dyn_agg_ops")
+pub fn elab_dyn_agg_ops(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (entries, span) = decl_csv_entries(site, "dyn_agg_ops")
+  if entries.is_empty() {
+    fail_decl("dyn_agg_ops requires name:SQL_NAME entries", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let ast_func = ast_sym("Func")
+  for entry in entries {
+    guard split_pair(entry, ":") is Some(pair) else {
+      fail_decl("dyn_agg_ops expected 'name:SQL_NAME', got '\{entry}'", span)
+    }
+    let name_id = @elab.Ident::raw(pair.left)
+    let sql_name_lit = @elab.Lit::str(pair.right)
+    let doc = @elab.Quote::doc("`\{pair.right}(expr)`.")
+    items.push(
+      @graft.quote! {
+        $doc
+        pub fn $name_id(expr : DynExpr) -> DynExpr {
+          { inner: $ast_func(name=$sql_name_lit, args=[expr.inner], distinct=false) }
+        }
+      },
+    )
+  }
+  finish_items(items, "dyn_agg_ops(\{entries.length()})")
+}
+
+///|
+/// Emits `SelectBuilder` join methods from `method:JoinKind` entries.
+#graft.decl_elab("dyn_join_ops")
+pub fn elab_dyn_join_ops(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (entries, span) = decl_csv_entries(site, "dyn_join_ops")
+  if entries.is_empty() {
+    fail_decl("dyn_join_ops requires method:JoinKind entries", span)
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    guard split_pair(entry, ":") is Some(pair) else {
+      fail_decl("dyn_join_ops expected 'method:JoinKind', got '\{entry}'", span)
+    }
+    let name_id = @elab.Ident::raw(pair.left)
+    let join_kind = @elab.Ident::raw(pair.right)
+    items.push(
+      @graft.quote! {
+        pub fn SelectBuilder::$name_id(
+          self : SelectBuilder,
+          table : String,
+          on : DynExpr,
+          alias_? : String,
+        ) -> SelectBuilder {
+          self.join_with($join_kind, table, alias_, on)
+        }
+      },
+    )
+  }
+  finish_items(items, "dyn_join_ops(\{entries.length()})")
+}
+
+///|
+/// Emits shared `returning`, `render`, and `verify` methods for dynamic DML builders.
+#graft.decl_elab("dyn_dml_ops")
+pub fn elab_dyn_dml_ops(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (builders, span) = decl_csv_entries(site, "dyn_dml_ops")
+  if builders.is_empty() {
+    fail_decl("dyn_dml_ops requires at least one builder type", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let ast_select_item = ast_sym("SelectItem")
+  let ast_dialect = ast_sym("Dialect")
+  let ast_rendered = ast_sym("RenderedSql")
+  let ast_render_stmt = ast_sym("render_statement")
+  let ast_sem_err = ast_sym("SqlSemanticError")
+  let ast_verify_stmt = ast_sym("verify_statement")
+  for b in builders {
+    let b_id = @elab.Ident::raw(b)
+    items.push(
+      @graft.quote! {
+        pub fn $b_id::returning(
+          self : $b_id,
+          items : Array[$ast_select_item],
+        ) -> $b_id {
+          { ..self, returning: items }
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub fn $b_id::render(self : $b_id, dialect : $ast_dialect) -> $ast_rendered {
+          $ast_render_stmt(self.build(), dialect)
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub fn $b_id::verify(self : $b_id) -> Unit raise $ast_sem_err {
+          $ast_verify_stmt(self.build())
+        }
+      },
+    )
+  }
+  finish_items(items, "dyn_dml_ops(\{builders.length()})")
+}

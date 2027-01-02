@@ -1,0 +1,243 @@
+///|
+/// Database execution backend abstraction decoupled from query construction.
+pub(open) trait Executor {
+  fn dialect(Self) -> @ast.Dialect
+  fn query_rows(Self, @ast.RenderedSql) -> Array[Row] raise ExecError
+  fn for_each_cursor(
+    Self,
+    @ast.RenderedSql,
+    (&RowCursor) -> Bool raise DecodeError,
+  ) -> Unit raise ExecError
+  fn exec_stmt(Self, @ast.RenderedSql) -> UInt64 raise ExecError
+}
+
+///|
+/// Executes `query` and decodes all returned rows (zero-allocation cursor path when available).
+pub fn[R] fetch_all(
+  db : &Executor,
+  query : Query[R],
+) -> Array[R] raise ExecError {
+  let rendered = query.render(db.dialect())
+  let out : Array[R] = []
+  if query.has_cursor_decoder() {
+    db.for_each_cursor(
+      rendered,
+      cur => {
+        out.push(query.decode_cursor_row(cur))
+        true
+      },
+    )
+  } else {
+    let rows = db.query_rows(rendered)
+    for row in rows {
+      let decoded = query.decode_row(row) catch {
+        e => raise Decode(e)
+      }
+      out.push(decoded)
+    }
+  }
+  out
+}
+
+///|
+/// Executes `query` and returns at most one row, short-circuiting after 2 rows.
+pub fn[R] fetch_opt(db : &Executor, query : Query[R]) -> R? raise ExecError {
+  let rendered = query.render(db.dialect())
+  if query.has_cursor_decoder() {
+    let mut first : R? = None
+    let mut seen : Int32 = 0
+    db.for_each_cursor(
+      rendered,
+      cur => {
+        seen += 1
+        if seen > 1 {
+          false
+        } else {
+          first = Some(query.decode_cursor_row(cur))
+          true
+        }
+      },
+    )
+    if seen > 1 {
+      raise TooManyRows(count=seen)
+    }
+    first
+  } else {
+    let rows = db.query_rows(rendered)
+    if rows.is_empty() {
+      None
+    } else if rows.length() > 1 {
+      raise TooManyRows(count=rows.length())
+    } else {
+      let decoded = query.decode_row(rows[0]) catch {
+        e => raise Decode(e)
+      }
+      Some(decoded)
+    }
+  }
+}
+
+///|
+/// Executes `query` and expects exactly one row, short-circuiting after 2 rows.
+pub fn[R] fetch_one(db : &Executor, query : Query[R]) -> R raise ExecError {
+  match fetch_opt(db, query) {
+    Some(row) => row
+    None => raise NotFound
+  }
+}
+
+///|
+/// Executes a DML statement and returns the affected row count.
+pub fn execute(
+  db : &Executor,
+  stmt : @ast.Statement,
+) -> UInt64 raise ExecError {
+  let rendered = @ast.render_statement(stmt, db.dialect())
+  db.exec_stmt(rendered)
+}
+
+///|
+/// Fetches a single record by primary key using `meta`.
+pub fn[R, Pk : ToSql] find_by_pk(
+  db : &Executor,
+  meta : TableMeta[R, Pk],
+  pk : Pk,
+) -> R? raise ExecError {
+  fetch_opt(db, meta.find_by_pk_query(pk))
+}
+
+///|
+/// Deletes a record by primary key using `meta`.
+pub fn[R, Pk : ToSql] delete_by_pk(
+  db : &Executor,
+  meta : TableMeta[R, Pk],
+  pk : Pk,
+) -> UInt64 raise ExecError {
+  execute(db, meta.delete_by_pk_stmt(pk))
+}
+
+///|
+/// Concrete session handle wrapping `&Executor` for `.gmbt` `using`/`given` injection.
+struct Session {
+  inner : &Executor
+  mut tx_depth : Int32
+}
+
+///|
+/// Wraps any `Executor` implementation in a concrete `Session`.
+pub fn Session::new(exec : &Executor) -> Session {
+  { inner: exec, tx_depth: 0, }
+}
+
+///|
+pub fn Session::dialect(self : Session) -> @ast.Dialect {
+  self.inner.dialect()
+}
+
+///|
+pub impl Executor for Session with fn dialect(self) {
+  self.inner.dialect()
+}
+
+///|
+pub impl Executor for Session with fn query_rows(self, sql) {
+  self.inner.query_rows(sql)
+}
+
+///|
+pub impl Executor for Session with fn for_each_cursor(self, sql, visit) {
+  self.inner.for_each_cursor(sql, visit)
+}
+
+///|
+pub impl Executor for Session with fn exec_stmt(self, sql) {
+  self.inner.exec_stmt(sql)
+}
+
+///|
+fn quote_savepoint_name(
+  dialect : @ast.Dialect,
+  name : String,
+) -> String raise ExecError {
+  if name.is_empty() {
+    raise Backend(message="savepoint name must not be empty")
+  }
+  for ch in name {
+    if ch == '\u{0000}' {
+      raise Backend(message="savepoint name must not contain NUL bytes")
+    }
+  }
+  @ast.quote_ident(dialect, name)
+}
+
+///|
+const SessionAndQueryForwarders = @gen.sql_session_forwarders! {
+  savepoint:SAVEPOINT,
+  release_savepoint:RELEASE SAVEPOINT,
+  rollback_to:ROLLBACK TO SAVEPOINT,
+}
+
+///|
+/// Executes a raw SQL command (e.g. DDL or transaction control) with optional parameters.
+pub fn Session::exec_sql(
+  self : Session,
+  sql : String,
+  params~ : Array[@ast.SqlValue] = [],
+) -> UInt64 raise ExecError {
+  self.inner.exec_stmt({ sql, params, })
+}
+
+///|
+/// Begins a database transaction.
+pub fn Session::begin(self : Session) -> Unit raise ExecError {
+  ignore(self.exec_sql("BEGIN"))
+}
+
+///|
+/// Commits the current database transaction.
+pub fn Session::commit(self : Session) -> Unit raise ExecError {
+  ignore(self.exec_sql("COMMIT"))
+}
+
+///|
+/// Rolls back the current database transaction.
+pub fn Session::rollback(self : Session) -> Unit raise ExecError {
+  ignore(self.exec_sql("ROLLBACK"))
+}
+
+///|
+/// Runs `action` inside a transaction (or automatic nested `SAVEPOINT` when already inside
+/// `with_tx`), committing/releasing on success and rolling back automatically on any raised error.
+pub fn[R] Session::with_tx(self : Session, action : () -> R raise) -> R raise {
+  let depth = self.tx_depth
+  let sp_name = "sylquel_sp_\{depth}"
+  if depth == 0 {
+    self.begin()
+  } else {
+    self.savepoint(sp_name)
+  }
+  self.tx_depth = depth + 1
+  errdefer {
+    self.tx_depth = depth
+    if depth == 0 {
+      self.rollback() catch {
+        _ => ()
+      }
+    } else {
+      self.rollback_to(sp_name) catch {
+        _ => ()
+      }
+      self.release_savepoint(sp_name) catch {
+        _ => ()
+      }
+    }
+  }
+  let res = action()
+  if depth == 0 {
+    self.commit()
+  } else {
+    self.release_savepoint(sp_name)
+  }
+  self.tx_depth = depth
+  res
+}

@@ -1,0 +1,73 @@
+///|
+/// Zero-allocation positional row cursor implemented directly by native drivers
+/// (e.g. `sqlite3_stmt*`) and by `Row` for mock/in-memory testing.
+pub(open) trait RowCursor {
+  fn col_count(Self) -> Int32
+  fn col_name(Self, Int32) -> String
+  fn is_null(Self, Int32) -> Bool
+  fn get_bool(Self, Int32) -> Bool raise DecodeError
+  fn get_int(Self, Int32) -> Int32 raise DecodeError
+  fn get_int64(Self, Int32) -> Int64 raise DecodeError
+  fn get_uint64(Self, Int32) -> UInt64 raise DecodeError
+  fn get_double(Self, Int32) -> Double raise DecodeError
+  fn get_string(Self, Int32) -> String raise DecodeError
+  fn get_bytes(Self, Int32) -> Bytes raise DecodeError
+  fn get_value(Self, Int32) -> @ast.SqlValue raise DecodeError
+}
+
+///|
+/// Direct positional decoding from a `&RowCursor` without intermediate `SqlValue` boxing.
+pub(open) trait FromCursor {
+  fn from_cursor(&RowCursor, Int32) -> Self raise DecodeError
+}
+
+///|
+pub impl RowCursor for Row with fn col_count(self) {
+  self.length()
+}
+
+///|
+pub impl RowCursor for Row with fn col_name(self, index) {
+  self.column_name(index).unwrap_or("#\{index}")
+}
+
+///|
+pub impl RowCursor for Row with fn is_null(self, index) {
+  (self.get_at(index) catch {
+    _ => @ast.SqlValue::Null
+  }) is Null
+}
+
+///|
+pub impl RowCursor for Row with fn get_value(self, index) {
+  self.get_at(index)
+}
+
+///|
+const ScalarCursorImpls = @gen.sql_cursor_scalars! {
+  Bool:bool,
+  Int32:int,
+  Int64:int64,
+  UInt64:uint64,
+  Double:double,
+  String:string,
+  Bytes:bytes,
+}
+
+///|
+pub impl[T : FromCursor] FromCursor for T? with fn from_cursor(cur, idx) {
+  if cur.is_null(idx) {
+    None
+  } else {
+    Some(T::from_cursor(cur, idx))
+  }
+}
+
+///|
+/// Convenience helper decoding column `index` from a `&RowCursor`.
+pub fn[T : FromCursor] cursor_decode(
+  cur : &RowCursor,
+  index : Int32,
+) -> T raise DecodeError {
+  T::from_cursor(cur, index)
+}

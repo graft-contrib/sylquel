@@ -1,0 +1,222 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/sylquel/dsl"
+
+import {
+  "graft-contrib/sylquel/ast",
+  "graft-contrib/sylquel/exec",
+}
+
+// Values
+pub fn[T, K : Filterable] avg(Expr[T, K]) -> Expr[Double, Agg]
+
+pub fn[T, K : Filterable] avg_opt(Expr[T, K]) -> Expr[Double?, Agg]
+
+pub fn[T, K : Filterable] count(Expr[T, K]) -> Expr[Int64, Agg]
+
+pub fn count_all() -> Expr[Int64, Agg]
+
+pub fn[T, K : Filterable] count_distinct(Expr[T, K]) -> Expr[Int64, Agg]
+
+pub fn delete_from(String) -> DeleteQuery
+
+pub fn insert_into(String) -> InsertQuery
+
+pub fn[T : @exec.ToSql] lit(T) -> Expr[T, Scalar]
+
+pub fn[T, K : Filterable] max(Expr[T, K]) -> Expr[T, Agg]
+
+pub fn[T, K : Filterable] max_opt(Expr[T, K]) -> Expr[T?, Agg]
+
+pub fn[T, K : Filterable] min(Expr[T, K]) -> Expr[T, Agg]
+
+pub fn[T, K : Filterable] min_opt(Expr[T, K]) -> Expr[T?, Agg]
+
+pub fn[T] over(Expr[T, Agg], partition_by? : Array[@ast.SqlExpr], order_by? : Array[@ast.OrderItem]) -> Expr[T, Win]
+
+pub fn[T] scalar_subquery(Subquery[T, One]) -> Expr[T, Scalar]
+
+pub fn[T, K : Filterable] sum(Expr[T, K]) -> Expr[T, Agg]
+
+pub fn[T, K : Filterable] sum_opt(Expr[T, K]) -> Expr[T?, Agg]
+
+pub fn update_table(String) -> UpdateQuery
+
+// Errors
+
+// Types and methods
+pub(all) struct Agg {
+}
+pub impl HavingAllowed for Agg
+pub impl SqlKind for Agg
+
+pub(all) struct Col {
+}
+pub impl Filterable for Col
+pub impl HavingAllowed for Col
+pub impl SqlKind for Col
+
+pub(all) struct Combined[L, R] {
+  left : L
+  right : R
+}
+pub impl[L : Filterable, R : Filterable] Filterable for Combined[L, R]
+pub impl[L : HavingAllowed, R : HavingAllowed] HavingAllowed for Combined[L, R]
+pub impl[L : SqlKind, R : SqlKind] SqlKind for Combined[L, R]
+
+type DeleteQuery
+pub fn DeleteQuery::exec(Self, &@exec.Executor) -> UInt64 raise @exec.ExecError
+pub fn[R : @exec.FromRow] DeleteQuery::fetch_all(Self, &@exec.Executor) -> Array[R] raise @exec.ExecError
+pub fn[R : @exec.FromRow] DeleteQuery::fetch_one(Self, &@exec.Executor) -> R raise @exec.ExecError
+pub fn[R : @exec.FromRow] DeleteQuery::fetch_opt(Self, &@exec.Executor) -> R? raise @exec.ExecError
+pub fn[K : Filterable] DeleteQuery::filter(Self, Expr[Bool, K]) -> Self
+pub fn DeleteQuery::render(Self, @ast.Dialect) -> @ast.RenderedSql
+pub fn DeleteQuery::returning(Self, Array[@ast.SelectItem]) -> Self
+pub fn[R : @exec.FromRow] DeleteQuery::to_query(Self, @ast.Dialect) -> @exec.Query[R]
+pub fn DeleteQuery::to_stmt(Self) -> @ast.Statement
+
+type Expr[T, K]
+pub fn[T, K1, K2] Expr::add(Self[T, K1], Self[T, K2]) -> Self[T, Combined[K1, K2]]
+pub fn[K1, K2] Expr::and_(Self[Bool, K1], Self[Bool, K2]) -> Self[Bool, Combined[K1, K2]]
+pub fn[T, K] Expr::as_(Self[T, K], String) -> @ast.SelectItem
+pub fn[T, K] Expr::asc(Self[T, K]) -> @ast.OrderItem
+pub fn[T : @exec.ToSql, K] Expr::between(Self[T, K], T, T, negated? : Bool) -> Self[Bool, K]
+pub fn[T, K1, K2] Expr::coalesce(Self[T?, K1], Self[T, K2]) -> Self[T, Combined[K1, K2]]
+pub fn[T, K] Expr::desc(Self[T, K]) -> @ast.OrderItem
+pub fn[T, K1, K2] Expr::div(Self[T, K1], Self[T, K2]) -> Self[T, Combined[K1, K2]]
+pub fn[T, K1, K2] Expr::eq(Self[T, K1], Self[T, K2]) -> Self[Bool, Combined[K1, K2]]
+pub fn[T, K1, K2] Expr::eq_nullable(Self[T, K1], Self[T?, K2]) -> Self[Bool, Combined[K1, K2]]
+pub fn[T : @exec.ToSql, K] Expr::eq_val(Self[T, K], T) -> Self[Bool, K]
+pub fn[T, K1, K2] Expr::ge(Self[T, K1], Self[T, K2]) -> Self[Bool, Combined[K1, K2]]
+pub fn[T : @exec.ToSql, K] Expr::ge_val(Self[T, K], T) -> Self[Bool, K]
+pub fn[T, K1, K2] Expr::gt(Self[T, K1], Self[T, K2]) -> Self[Bool, Combined[K1, K2]]
+pub fn[T : @exec.ToSql, K] Expr::gt_val(Self[T, K], T) -> Self[Bool, K]
+pub fn[K] Expr::ilike(Self[String, K], String, negated? : Bool) -> Self[Bool, K]
+pub fn[T, K, Card] Expr::in_subquery(Self[T, K], Subquery[T, Card], negated? : Bool) -> Self[Bool, K]
+pub fn[T : @exec.ToSql, K] Expr::in_vals(Self[T, K], Array[T], negated? : Bool) -> Self[Bool, K]
+pub fn[T, K] Expr::is_not_null(Self[T, K]) -> Self[Bool, K]
+pub fn[T, K] Expr::is_null(Self[T, K]) -> Self[Bool, K]
+pub fn[T, K] Expr::kind(Self[T, K]) -> K
+pub fn[T, K1, K2] Expr::le(Self[T, K1], Self[T, K2]) -> Self[Bool, Combined[K1, K2]]
+pub fn[T : @exec.ToSql, K] Expr::le_val(Self[T, K], T) -> Self[Bool, K]
+pub fn[K] Expr::like(Self[String, K], String, negated? : Bool) -> Self[Bool, K]
+pub fn[T, K1, K2] Expr::lt(Self[T, K1], Self[T, K2]) -> Self[Bool, Combined[K1, K2]]
+pub fn[T : @exec.ToSql, K] Expr::lt_val(Self[T, K], T) -> Self[Bool, K]
+pub fn[T, K1, K2] Expr::mul(Self[T, K1], Self[T, K2]) -> Self[T, Combined[K1, K2]]
+pub fn[T, K1, K2] Expr::ne(Self[T, K1], Self[T, K2]) -> Self[Bool, Combined[K1, K2]]
+pub fn[T, K1, K2] Expr::ne_nullable(Self[T, K1], Self[T?, K2]) -> Self[Bool, Combined[K1, K2]]
+pub fn[T : @exec.ToSql, K] Expr::ne_val(Self[T, K], T) -> Self[Bool, K]
+pub fn[K] Expr::not_(Self[Bool, K]) -> Self[Bool, K]
+pub fn[K1, K2] Expr::or_(Self[Bool, K1], Self[Bool, K2]) -> Self[Bool, Combined[K1, K2]]
+pub fn[T, K1, K2] Expr::sub(Self[T, K1], Self[T, K2]) -> Self[T, Combined[K1, K2]]
+pub fn[T, K] Expr::to_ast(Self[T, K]) -> @ast.SqlExpr
+pub fn[T, K] Expr::to_item(Self[T, K]) -> @ast.SelectItem
+
+type InsertQuery
+pub fn InsertQuery::columns(Self, Array[String]) -> Self
+pub fn InsertQuery::exec(Self, &@exec.Executor) -> UInt64 raise @exec.ExecError
+pub fn[R : @exec.FromRow] InsertQuery::fetch_all(Self, &@exec.Executor) -> Array[R] raise @exec.ExecError
+pub fn[R : @exec.FromRow] InsertQuery::fetch_one(Self, &@exec.Executor) -> R raise @exec.ExecError
+pub fn[R : @exec.FromRow] InsertQuery::fetch_opt(Self, &@exec.Executor) -> R? raise @exec.ExecError
+pub fn InsertQuery::on_conflict_do_update(Self, Array[String], Array[String]) -> Self
+pub fn InsertQuery::render(Self, @ast.Dialect) -> @ast.RenderedSql
+pub fn InsertQuery::returning(Self, Array[@ast.SelectItem]) -> Self
+pub fn[T : @exec.ToSql] InsertQuery::set_val(Self, TypedCol[T], T) -> Self
+pub fn[R : @exec.FromRow] InsertQuery::to_query(Self, @ast.Dialect) -> @exec.Query[R]
+pub fn InsertQuery::to_stmt(Self) -> @ast.Statement
+pub fn InsertQuery::values(Self, Array[@ast.SqlValue]) -> Self
+
+pub(all) struct Many {
+}
+
+pub(all) struct One {
+}
+
+pub(all) struct Scalar {
+}
+pub impl Filterable for Scalar
+pub impl HavingAllowed for Scalar
+pub impl SqlKind for Scalar
+
+type Subquery[T, Card]
+pub fn[T, Card] Subquery::to_select(Self[T, Card]) -> @ast.SelectStmt
+
+pub struct TypedCol[T] {
+  table : String?
+  name : String
+  // private fields
+}
+pub fn[T] TypedCol::as_(Self[T], String) -> @ast.SelectItem
+pub fn[T] TypedCol::asc(Self[T]) -> @ast.OrderItem
+pub fn[T] TypedCol::avg(Self[T]) -> Expr[Double, Agg]
+pub fn[T] TypedCol::avg_opt(Self[T]) -> Expr[Double?, Agg]
+pub fn[T : @exec.ToSql] TypedCol::between(Self[T], T, T, negated? : Bool) -> Expr[Bool, Col]
+pub fn[T, K] TypedCol::coalesce(Self[T?], Expr[T, K]) -> Expr[T, Combined[Col, K]]
+pub fn[T : @exec.ToSql] TypedCol::coalesce_val(Self[T?], T) -> Expr[T, Col]
+pub fn[T] TypedCol::count(Self[T]) -> Expr[Int64, Agg]
+pub fn[T] TypedCol::count_distinct(Self[T]) -> Expr[Int64, Agg]
+pub fn[T] TypedCol::desc(Self[T]) -> @ast.OrderItem
+pub fn[T] TypedCol::eq_col(Self[T], Self[T]) -> Expr[Bool, Col]
+pub fn[T, K] TypedCol::eq_expr(Self[T], Expr[T, K]) -> Expr[Bool, Combined[Col, K]]
+pub fn[T] TypedCol::eq_opt(Self[T], Self[T?]) -> Expr[Bool, Col]
+pub fn[T : @exec.ToSql] TypedCol::eq_val(Self[T], T) -> Expr[Bool, Col]
+pub fn[T] TypedCol::expr(Self[T]) -> Expr[T, Col]
+pub fn[T, K] TypedCol::ge_expr(Self[T], Expr[T, K]) -> Expr[Bool, Combined[Col, K]]
+pub fn[T : @exec.ToSql] TypedCol::ge_val(Self[T], T) -> Expr[Bool, Col]
+pub fn[T, K] TypedCol::gt_expr(Self[T], Expr[T, K]) -> Expr[Bool, Combined[Col, K]]
+pub fn[T : @exec.ToSql] TypedCol::gt_val(Self[T], T) -> Expr[Bool, Col]
+pub fn TypedCol::ilike(Self[String], String, negated? : Bool) -> Expr[Bool, Col]
+pub fn[T, Card] TypedCol::in_subquery(Self[T], Subquery[T, Card], negated? : Bool) -> Expr[Bool, Col]
+pub fn[T : @exec.ToSql] TypedCol::in_vals(Self[T], Array[T], negated? : Bool) -> Expr[Bool, Col]
+pub fn[T] TypedCol::is_not_null(Self[T]) -> Expr[Bool, Col]
+pub fn[T] TypedCol::is_null(Self[T]) -> Expr[Bool, Col]
+pub fn[T, K] TypedCol::le_expr(Self[T], Expr[T, K]) -> Expr[Bool, Combined[Col, K]]
+pub fn[T : @exec.ToSql] TypedCol::le_val(Self[T], T) -> Expr[Bool, Col]
+pub fn TypedCol::like(Self[String], String, negated? : Bool) -> Expr[Bool, Col]
+pub fn[T, K] TypedCol::lt_expr(Self[T], Expr[T, K]) -> Expr[Bool, Combined[Col, K]]
+pub fn[T : @exec.ToSql] TypedCol::lt_val(Self[T], T) -> Expr[Bool, Col]
+pub fn[T] TypedCol::max(Self[T]) -> Expr[T, Agg]
+pub fn[T] TypedCol::max_opt(Self[T]) -> Expr[T?, Agg]
+pub fn[T] TypedCol::min(Self[T]) -> Expr[T, Agg]
+pub fn[T] TypedCol::min_opt(Self[T]) -> Expr[T?, Agg]
+pub fn[T] TypedCol::ne_col(Self[T], Self[T]) -> Expr[Bool, Col]
+pub fn[T, K] TypedCol::ne_expr(Self[T], Expr[T, K]) -> Expr[Bool, Combined[Col, K]]
+pub fn[T] TypedCol::ne_opt(Self[T], Self[T?]) -> Expr[Bool, Col]
+pub fn[T : @exec.ToSql] TypedCol::ne_val(Self[T], T) -> Expr[Bool, Col]
+pub fn[T] TypedCol::new(String, table? : String) -> Self[T]
+pub fn[T] TypedCol::sum(Self[T]) -> Expr[T, Agg]
+pub fn[T] TypedCol::sum_opt(Self[T]) -> Expr[T?, Agg]
+pub fn[T] TypedCol::to_ast(Self[T]) -> @ast.SqlExpr
+pub fn[T] TypedCol::to_item(Self[T]) -> @ast.SelectItem
+
+type UpdateQuery
+pub fn UpdateQuery::assignment_count(Self) -> Int32
+pub fn UpdateQuery::exec(Self, &@exec.Executor) -> UInt64 raise @exec.ExecError
+pub fn[R : @exec.FromRow] UpdateQuery::fetch_all(Self, &@exec.Executor) -> Array[R] raise @exec.ExecError
+pub fn[R : @exec.FromRow] UpdateQuery::fetch_one(Self, &@exec.Executor) -> R raise @exec.ExecError
+pub fn[R : @exec.FromRow] UpdateQuery::fetch_opt(Self, &@exec.Executor) -> R? raise @exec.ExecError
+pub fn[K : Filterable] UpdateQuery::filter(Self, Expr[Bool, K]) -> Self
+pub fn UpdateQuery::render(Self, @ast.Dialect) -> @ast.RenderedSql
+pub fn UpdateQuery::returning(Self, Array[@ast.SelectItem]) -> Self
+pub fn[T : @exec.ToSql] UpdateQuery::set_val(Self, TypedCol[T], T) -> Self
+pub fn[R : @exec.FromRow] UpdateQuery::to_query(Self, @ast.Dialect) -> @exec.Query[R]
+pub fn UpdateQuery::to_stmt(Self) -> @ast.Statement
+
+pub(all) struct Win {
+}
+pub impl SqlKind for Win
+
+// Type aliases
+
+// Traits
+pub trait Filterable {
+  fn is_filterable(Self) -> Bool
+}
+
+pub trait HavingAllowed {
+  fn is_having_allowed(Self) -> Bool
+}
+
+pub trait SqlKind {
+  fn kind_rank(Self) -> Int32
+  fn kind_name(Self) -> String
+}

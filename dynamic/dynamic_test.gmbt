@@ -1,0 +1,90 @@
+///|
+test "dynamic select with join, CTE, window, and raw_expr" {
+  let cte = @dynamic.select(
+    [
+      @dynamic.col("id").to_item(),
+      @dynamic.col("dept").to_item(),
+      @dynamic.col("salary").to_item(),
+    ],
+  ).from("employees").where_(@dynamic.raw_expr("active = true")).build()
+
+  let q = @dynamic.select(
+    [
+      @dynamic.table_col("e", "id").to_item(),
+      @dynamic.sum(@dynamic.table_col("e", "salary")).over(
+        partition_by=[@dynamic.table_col("e", "dept")],
+        order_by=[@dynamic.table_col("e", "id").asc()],
+      ).as_("running_total"),
+    ],
+  ).with_cte("active_emp", cte).from("active_emp", alias_="e").left_join(
+    "departments",
+    @dynamic.table_col("e", "dept").eq(@dynamic.table_col("d", "id")),
+    alias_="d",
+  ).where_(@dynamic.table_col("e", "salary").ge(@dynamic.val(1000L))).limit(20L)
+
+  q.verify()
+  let pg = q.render(Postgres)
+  assert_true(pg.sql.contains("WITH \"active_emp\" AS"))
+  assert_true(pg.sql.contains("LEFT JOIN \"departments\" AS \"d\""))
+  assert_true(pg.sql.contains("OVER (PARTITION BY"))
+  assert_eq(pg.params, [Int64(1000L), Int64(20L)])
+}
+
+///|
+test "dynamic builder verify catches semantic errors" {
+  let cases : Array[#(
+    builder : @dynamic.SelectBuilder,
+    check : (Error) -> Bool,
+  )] = [
+    #(
+      builder = @dynamic.select([@dynamic.col("id").to_item()]).from(
+        "emp",
+      ).where_(@dynamic.count_all().gt(@dynamic.val(1L))),
+      check = e => e is @ast.AggInWhere(..),
+    ),
+    #(
+      builder = @dynamic.select(
+        [@dynamic.col("dept").to_item(), @dynamic.count_all().to_item()],
+      ).from("emp"),
+      check = e => e is @ast.UngroupedColumn(col="dept"),
+    ),
+  ]
+  for c in cases {
+    let mut caught = false
+    c.builder.verify() catch {
+      e => caught = (c.check)(e)
+    }
+    assert_true(caught)
+  }
+}
+
+///|
+test "dynamic DML builders and mock execution" {
+  let ins = @dynamic.insert_into("users").columns(["name", "age"]).values(
+    [@dynamic.val("alice"), @dynamic.val(30)],
+  ).returning([@dynamic.col("id").to_item()])
+  ins.verify()
+  assert_eq(
+    ins.render(Postgres).sql,
+    "INSERT INTO \"users\" (\"name\", \"age\") VALUES ($1, $2) RETURNING \"id\"",
+  )
+
+  let upd = @dynamic.update_table("users").set("age", @dynamic.val(31)).where_(
+    @dynamic.col("name").eq(@dynamic.val("alice")),
+  )
+  upd.verify()
+
+  let del = @dynamic.delete_from("users").where_(
+    @dynamic.col("id").eq(@dynamic.val(99L)),
+  )
+  del.verify()
+
+  let db = @exec.MockExecutor::new(dialect=Postgres)
+  db.push_affected(1UL)
+  assert_eq(@exec.execute(db, upd.build()), 1UL)
+  db.push_rows([@exec.Row::from_values(["id"], [Int64(5L)])])
+  let sel_q : @exec.Query[Int64] = @dynamic.select(
+    [@dynamic.col("id").to_item()],
+  ).from("users").to_query()
+  assert_eq(@exec.fetch_one(db, sel_q), 5L)
+}

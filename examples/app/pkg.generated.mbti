@@ -1,0 +1,72 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/sylquel_app"
+
+import {
+  "graft-contrib/sylquel/ast",
+  "graft-contrib/sylquel/dsl",
+  "graft-contrib/sylquel/exec",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn find_account(Int64, @exec.Session) -> Account? raise @exec.ExecError
+
+pub fn public_accounts(Int64, @exec.Session) -> Array[(Int64, String, String)] raise @exec.ExecError
+
+pub fn rename_account(Int64, String, @exec.Session) -> UInt64 raise @exec.ExecError
+
+pub fn search_accounts(String) -> @exec.Query[Account]
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct Account {
+  id : Int64
+  name : String
+  dept : String
+  secret : String
+}
+pub fn Account::cols(alias_? : String) -> AccountTable
+pub fn Account::table_meta() -> @exec.TableMeta[Self, Int64]
+pub impl @exec.FromRow for Account
+
+pub struct AccountTable {
+  id : @dsl.TypedCol[Int64]
+  name : @dsl.TypedCol[String]
+  dept : @dsl.TypedCol[String]
+  secret : @dsl.TypedCol[String]
+}
+
+pub(all) struct EngAccounts {
+}
+pub fn EngAccounts::all(&@exec.Executor, min_id~ : Int64) -> Array[EngAccountsRow] raise @exec.ExecError
+pub fn EngAccounts::one(&@exec.Executor, min_id~ : Int64) -> EngAccountsRow raise @exec.ExecError
+pub fn EngAccounts::opt(&@exec.Executor, min_id~ : Int64) -> EngAccountsRow? raise @exec.ExecError
+pub fn EngAccounts::query(min_id~ : Int64) -> @exec.Query[EngAccountsRow]
+pub fn EngAccounts::sql(dialect? : @ast.Dialect) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct EngAccountsRow {
+  id : Int64
+  name : String
+  team : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Team {
+  id : Int64
+  title : String
+}
+pub fn Team::cols(alias_? : String) -> TeamTable
+pub fn Team::table_meta() -> @exec.TableMeta[Self, Int64]
+pub impl @exec.FromRow for Team
+
+pub struct TeamTable {
+  id : @dsl.TypedCol[Int64]
+  title : @dsl.TypedCol[String]
+}
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,143 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/sylquel/row"
+
+import {
+  "graft-contrib/sylquel/ast",
+  "graft-contrib/sylquel/dsl",
+  "graft-contrib/sylquel/exec",
+}
+
+// Values
+pub fn case_() -> CaseStart
+
+pub fn count_all() -> Expr[Int64, @dsl.Agg]
+
+pub fn dense_rank() -> Expr[Int64, @dsl.Agg]
+
+pub fn[T : @exec.ToSql] lit(T) -> Expr[T, @dsl.Scalar]
+
+pub fn rank() -> Expr[Int64, @dsl.Agg]
+
+pub fn row_number() -> Expr[Int64, @dsl.Agg]
+
+// Errors
+
+// Types and methods
+type AggCol[T]
+pub fn[T : SqlNum] AggCol::avg(Self[T]) -> Expr[Double, @dsl.Agg]
+pub fn[T : SqlNum] AggCol::avg_opt(Self[T]) -> Expr[Double?, @dsl.Agg]
+pub fn[T] AggCol::count(Self[T]) -> Expr[Int64, @dsl.Agg]
+pub fn[T] AggCol::count_distinct(Self[T]) -> Expr[Int64, @dsl.Agg]
+pub fn[T] AggCol::max(Self[T]) -> Expr[T, @dsl.Agg]
+pub fn[T] AggCol::min(Self[T]) -> Expr[T, @dsl.Agg]
+pub fn[T : SqlNum] AggCol::sum(Self[T]) -> Expr[T, @dsl.Agg]
+pub impl[T : SqlNum] Add for AggCol[T]
+pub impl[T : SqlNum] Div for AggCol[T]
+pub impl[T : SqlNum] Mul for AggCol[T]
+pub impl[T : SqlNum] Sub for AggCol[T]
+
+pub(all) struct BoolSlot {
+}
+pub fn BoolSlot::encode_slot(Self, Bool) -> @ast.SqlValue
+
+pub(all) struct BytesSlot {
+}
+pub fn BytesSlot::encode_slot(Self, Bytes) -> @ast.SqlValue
+
+type CaseBuilder[T, K]
+
+pub struct CaseStart {
+}
+
+pub(all) struct DoubleSlot {
+}
+pub fn DoubleSlot::encode_slot(Self, Double) -> @ast.SqlValue
+
+type Expr[T, K]
+pub fn[T, K] Expr::asc(Self[T, K]) -> @ast.OrderItem
+pub fn[T, K] Expr::asc_nulls_first(Self[T, K]) -> @ast.OrderItem
+pub fn[T, K] Expr::asc_nulls_last(Self[T, K]) -> @ast.OrderItem
+pub fn[T : SqlNum, K : @dsl.Filterable] Expr::avg(Self[T, K]) -> Self[Double, @dsl.Agg]
+pub fn[T : SqlNum, K : @dsl.Filterable] Expr::avg_opt(Self[T, K]) -> Self[Double?, @dsl.Agg]
+pub fn[T, K] Expr::cast_float64(Self[T, K]) -> Self[Double, K]
+pub fn[T, K] Expr::cast_int64(Self[T, K]) -> Self[Int64, K]
+pub fn[T, K] Expr::cast_text(Self[T, K]) -> Self[String, K]
+pub fn[T, K : @dsl.Filterable] Expr::count(Self[T, K]) -> Self[Int64, @dsl.Agg]
+pub fn[T, K : @dsl.Filterable] Expr::count_distinct(Self[T, K]) -> Self[Int64, @dsl.Agg]
+pub fn[T, K] Expr::desc(Self[T, K]) -> @ast.OrderItem
+pub fn[T, K] Expr::desc_nulls_first(Self[T, K]) -> @ast.OrderItem
+pub fn[T, K] Expr::desc_nulls_last(Self[T, K]) -> @ast.OrderItem
+pub fn[K] Expr::ilike(Self[String, K], String, negated? : Bool) -> Self[Bool, K]
+pub fn[T, K, Card] Expr::in_subquery(Self[T, K], @dsl.Subquery[T, Card], negated? : Bool) -> Self[Bool, K]
+pub fn[T : @exec.ToSql, K] Expr::in_vals(Self[T, K], Array[T], negated? : Bool) -> Self[Bool, K]
+pub fn[T, K] Expr::is_not_null(Self[T, K]) -> Self[Bool, K]
+pub fn[T, K] Expr::is_null(Self[T, K]) -> Self[Bool, K]
+pub fn[T, K] Expr::kind(Self[T, K]) -> K
+pub fn[K] Expr::like(Self[String, K], String, negated? : Bool) -> Self[Bool, K]
+pub fn[T, K : @dsl.Filterable] Expr::max(Self[T, K]) -> Self[T, @dsl.Agg]
+pub fn[T, K : @dsl.Filterable] Expr::min(Self[T, K]) -> Self[T, @dsl.Agg]
+pub fn[K] Expr::not_(Self[Bool, K]) -> Self[Bool, K]
+pub fn[K] Expr::not_ilike(Self[String, K], String) -> Self[Bool, K]
+pub fn[T, K, Card] Expr::not_in_subquery(Self[T, K], @dsl.Subquery[T, Card]) -> Self[Bool, K]
+pub fn[T : @exec.ToSql, K] Expr::not_in_vals(Self[T, K], Array[T]) -> Self[Bool, K]
+pub fn[K] Expr::not_like(Self[String, K], String) -> Self[Bool, K]
+pub fn[T] Expr::over(Self[T, @dsl.Agg], partition_by? : Array[@ast.SqlExpr], order_by? : Array[@ast.OrderItem]) -> Self[T, @dsl.Win]
+pub fn[T : SqlNum, K : @dsl.Filterable] Expr::sum(Self[T, K]) -> Self[T, @dsl.Agg]
+pub fn[T, K] Expr::to_ast(Self[T, K]) -> @ast.SqlExpr
+pub impl[T : SqlNum, K] Add for Expr[T, K]
+pub impl[T : SqlNum, K] Div for Expr[T, K]
+pub impl[T : SqlNum, K] Mul for Expr[T, K]
+pub impl[T : SqlNum, K] Neg for Expr[T, K]
+pub impl[T : SqlNum, K] Sub for Expr[T, K]
+
+type GroupedRowQuery[S, G]
+
+pub(all) struct Int32Slot {
+}
+pub fn Int32Slot::encode_slot(Self, Int32) -> @ast.SqlValue
+
+pub(all) struct Int64Slot {
+}
+pub fn Int64Slot::encode_slot(Self, Int64) -> @ast.SqlValue
+
+pub(all) struct OptInt64Slot {
+}
+pub fn OptInt64Slot::encode_slot(Self, Int64?) -> @ast.SqlValue
+
+pub(all) struct OptStringSlot {
+}
+pub fn OptStringSlot::encode_slot(Self, String?) -> @ast.SqlValue
+
+type RowQuery[S]
+pub fn[S] RowQuery::column_names(Self[S]) -> Array[String]
+pub fn[S] RowQuery::distinct(Self[S]) -> Self[S]
+pub fn[S] RowQuery::except(Self[S], Self[S]) -> Self[S]
+pub fn[S] RowQuery::intersect(Self[S], Self[S]) -> Self[S]
+pub fn[S] RowQuery::limit(Self[S], Int64) -> Self[S]
+pub fn[S] RowQuery::offset(Self[S], Int64) -> Self[S]
+pub fn[S] RowQuery::render(Self[S], @ast.Dialect) -> @ast.RenderedSql
+pub fn[S] RowQuery::to_select(Self[S]) -> @ast.SelectStmt
+pub fn[S] RowQuery::union(Self[S], Self[S]) -> Self[S]
+pub fn[S] RowQuery::union_all(Self[S], Self[S]) -> Self[S]
+pub fn[S] RowQuery::verify(Self[S]) -> Unit raise @ast.SqlSemanticError
+pub fn[S] RowQuery::with_cursor_decoder(Self[S], (&@exec.RowCursor) -> S raise @exec.DecodeError) -> @exec.Query[S]
+
+pub(all) struct StringSlot {
+}
+pub fn StringSlot::encode_slot(Self, String) -> @ast.SqlValue
+
+pub(all) struct UInt64Slot {
+}
+pub fn UInt64Slot::encode_slot(Self, UInt64) -> @ast.SqlValue
+
+// Type aliases
+
+// Traits
+pub trait SqlNum {
+  fn is_sql_num(Self) -> Bool
+}
+pub impl SqlNum for Int32
+pub impl SqlNum for Int64
+pub impl SqlNum for UInt64
+pub impl SqlNum for Double
+pub impl[T : SqlNum] SqlNum for T?

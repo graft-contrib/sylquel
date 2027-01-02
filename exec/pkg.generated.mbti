@@ -1,0 +1,191 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/sylquel/exec"
+
+import {
+  "graft-contrib/sylquel/ast",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn[T : FromCursor] cursor_decode(&RowCursor, Int32) -> T raise DecodeError
+
+pub fn[R, Pk : ToSql] delete_by_pk(&Executor, TableMeta[R, Pk], Pk) -> UInt64 raise ExecError
+
+pub fn execute(&Executor, @ast.Statement) -> UInt64 raise ExecError
+
+pub fn[R] fetch_all(&Executor, Query[R]) -> Array[R] raise ExecError
+
+pub fn[R] fetch_one(&Executor, Query[R]) -> R raise ExecError
+
+pub fn[R] fetch_opt(&Executor, Query[R]) -> R? raise ExecError
+
+pub fn[R, Pk : ToSql] find_by_pk(&Executor, TableMeta[R, Pk], Pk) -> R? raise ExecError
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror DecodeError {
+  MissingColumn(name~ : String)
+  ColumnOutOfBounds(index~ : Int32, length~ : Int32)
+  TypeMismatch(column~ : String, expected~ : String, actual~ : String)
+  UnexpectedNull(column~ : String, expected~ : String)
+}
+pub impl Show for DecodeError
+
+#derive(Eq, @debug.Debug)
+pub(all) suberror ExecError {
+  Decode(DecodeError)
+  NotFound
+  TooManyRows(count~ : Int32)
+  Backend(message~ : String)
+}
+pub impl Show for ExecError
+
+// Types and methods
+pub struct MockExecutor {
+  dialect : @ast.Dialect
+  // private fields
+}
+pub fn MockExecutor::history(Self) -> Array[@ast.RenderedSql]
+pub fn MockExecutor::last_sql(Self) -> @ast.RenderedSql?
+pub fn MockExecutor::new(dialect? : @ast.Dialect) -> Self
+pub fn MockExecutor::push_affected(Self, UInt64) -> Unit
+pub fn MockExecutor::push_rows(Self, Array[Row]) -> Unit
+pub impl Executor for MockExecutor
+
+type Query[R]
+pub fn[R] Query::decode_cursor_row(Self[R], &RowCursor) -> R raise DecodeError
+pub fn[R] Query::decode_row(Self[R], Row) -> R raise DecodeError
+pub fn[R] Query::fetch_all(Self[R], &Executor) -> Array[R] raise ExecError
+pub fn[R] Query::fetch_one(Self[R], &Executor) -> R raise ExecError
+pub fn[R] Query::fetch_opt(Self[R], &Executor) -> R? raise ExecError
+pub fn[R] Query::from_cursor(String, Array[@ast.SqlValue], (&RowCursor) -> R raise DecodeError) -> Self[R]
+pub fn[R] Query::from_dialect_cursor((@ast.Dialect) -> String, Array[@ast.SqlValue], (&RowCursor) -> R raise DecodeError) -> Self[R]
+pub fn[R : FromRow] Query::from_dialect_sql_row((@ast.Dialect) -> String, Array[@ast.SqlValue]) -> Self[R]
+pub fn[R : FromRow] Query::from_rendered_row(@ast.RenderedSql) -> Self[R]
+pub fn[R : FromRow] Query::from_sql_row(String, Array[@ast.SqlValue]) -> Self[R]
+pub fn[R] Query::has_cursor_decoder(Self[R]) -> Bool
+pub fn[R] Query::render(Self[R], @ast.Dialect) -> @ast.RenderedSql
+pub fn[R : FromRow] Query::select(@ast.SelectStmt) -> Self[R]
+pub fn[R] Query::verify(Self[R]) -> Unit raise @ast.SqlSemanticError
+pub fn[R] Query::with_cursor_decoder(@ast.Statement, (&RowCursor) -> R raise DecodeError) -> Self[R]
+pub fn[R] Query::with_decoder(@ast.Statement, (Row) -> R raise DecodeError) -> Self[R]
+
+pub struct Row {
+  columns : Array[String]
+  values : Array[@ast.SqlValue]
+}
+pub fn Row::column_name(Self, Int32) -> String?
+pub fn[T : FromSql] Row::decode(Self, String) -> T raise DecodeError
+pub fn[T : FromSql] Row::decode_at(Self, Int32) -> T raise DecodeError
+pub fn Row::from_values(Array[String], Array[@ast.SqlValue]) -> Self
+pub fn Row::get_at(Self, Int32) -> @ast.SqlValue raise DecodeError
+pub fn Row::get_by_name(Self, String) -> @ast.SqlValue raise DecodeError
+pub fn Row::length(Self) -> Int32
+pub impl RowCursor for Row
+
+type Session
+pub fn Session::begin(Self) -> Unit raise ExecError
+pub fn Session::commit(Self) -> Unit raise ExecError
+pub fn[R, Pk : ToSql] Session::delete_by_pk(Self, TableMeta[R, Pk], Pk) -> UInt64 raise ExecError
+pub fn Session::dialect(Self) -> @ast.Dialect
+pub fn Session::exec_sql(Self, String, params? : Array[@ast.SqlValue]) -> UInt64 raise ExecError
+pub fn Session::execute(Self, @ast.Statement) -> UInt64 raise ExecError
+pub fn[R] Session::fetch_all(Self, Query[R]) -> Array[R] raise ExecError
+pub fn[R] Session::fetch_one(Self, Query[R]) -> R raise ExecError
+pub fn[R] Session::fetch_opt(Self, Query[R]) -> R? raise ExecError
+pub fn[R, Pk : ToSql] Session::find_by_pk(Self, TableMeta[R, Pk], Pk) -> R? raise ExecError
+pub fn Session::new(&Executor) -> Self
+pub fn Session::release_savepoint(Self, String) -> Unit raise ExecError
+pub fn Session::rollback(Self) -> Unit raise ExecError
+pub fn Session::rollback_to(Self, String) -> Unit raise ExecError
+pub fn Session::savepoint(Self, String) -> Unit raise ExecError
+pub fn[R] Session::with_tx(Self, () -> R raise) -> R raise
+pub impl Executor for Session
+
+pub struct TableMeta[R, Pk] {
+  table : String
+  pk_column : String
+  columns : Array[String]
+  decode : (Row) -> R raise DecodeError
+  // private fields
+}
+pub fn[R, Pk : ToSql] TableMeta::delete_by_pk_stmt(Self[R, Pk], Pk) -> @ast.Statement
+pub fn[R, Pk : ToSql] TableMeta::find_by_pk_query(Self[R, Pk], Pk) -> Query[R]
+pub fn[R, Pk] TableMeta::new(String, String, Array[String], (Row) -> R raise DecodeError) -> Self[R, Pk]
+pub fn[R, Pk] TableMeta::select_all_query(Self[R, Pk]) -> Query[R]
+
+// Type aliases
+
+// Traits
+pub(open) trait Executor {
+  fn dialect(Self) -> @ast.Dialect
+  fn query_rows(Self, @ast.RenderedSql) -> Array[Row] raise ExecError
+  fn for_each_cursor(Self, @ast.RenderedSql, (&RowCursor) -> Bool raise DecodeError) -> Unit raise ExecError
+  fn exec_stmt(Self, @ast.RenderedSql) -> UInt64 raise ExecError
+}
+
+pub(open) trait FromCursor {
+  fn from_cursor(&RowCursor, Int32) -> Self raise DecodeError
+}
+pub impl FromCursor for Bool
+pub impl FromCursor for Int32
+pub impl FromCursor for Int64
+pub impl FromCursor for UInt64
+pub impl FromCursor for Double
+pub impl FromCursor for String
+pub impl[T : FromCursor] FromCursor for T?
+pub impl FromCursor for Bytes
+
+pub(open) trait FromRow {
+  fn from_row(Row) -> Self raise DecodeError
+}
+pub impl FromRow for Bool
+pub impl FromRow for Int32
+pub impl FromRow for Int64
+pub impl FromRow for UInt64
+pub impl FromRow for Double
+pub impl FromRow for String
+pub impl[T : FromSql] FromRow for T?
+pub impl FromRow for Bytes
+pub impl[A : FromSql, B : FromSql] FromRow for (A, B)
+pub impl[A : FromSql, B : FromSql, C : FromSql] FromRow for (A, B, C)
+
+pub(open) trait FromSql {
+  fn from_sql(@ast.SqlValue, column~ : String) -> Self raise DecodeError
+}
+pub impl FromSql for Bool
+pub impl FromSql for Int32
+pub impl FromSql for Int64
+pub impl FromSql for UInt64
+pub impl FromSql for Double
+pub impl FromSql for String
+pub impl[T : FromSql] FromSql for T?
+pub impl FromSql for Bytes
+pub impl FromSql for @ast.SqlValue
+
+pub(open) trait RowCursor {
+  fn col_count(Self) -> Int32
+  fn col_name(Self, Int32) -> String
+  fn is_null(Self, Int32) -> Bool
+  fn get_bool(Self, Int32) -> Bool raise DecodeError
+  fn get_int(Self, Int32) -> Int32 raise DecodeError
+  fn get_int64(Self, Int32) -> Int64 raise DecodeError
+  fn get_uint64(Self, Int32) -> UInt64 raise DecodeError
+  fn get_double(Self, Int32) -> Double raise DecodeError
+  fn get_string(Self, Int32) -> String raise DecodeError
+  fn get_bytes(Self, Int32) -> Bytes raise DecodeError
+  fn get_value(Self, Int32) -> @ast.SqlValue raise DecodeError
+}
+
+pub(open) trait ToSql {
+  fn to_sql(Self) -> @ast.SqlValue
+}
+pub impl ToSql for Bool
+pub impl ToSql for Int32
+pub impl ToSql for Int64
+pub impl ToSql for UInt64
+pub impl ToSql for Double
+pub impl ToSql for String
+pub impl[T : ToSql] ToSql for T?
+pub impl ToSql for Bytes
+pub impl ToSql for @ast.SqlValue

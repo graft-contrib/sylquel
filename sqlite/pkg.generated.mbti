@@ -1,0 +1,40 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/sylquel/sqlite"
+
+import {
+  "graft-contrib/sylquel/ast",
+  "graft-contrib/sylquel/exec",
+}
+
+// Values
+pub fn[R] with_sqlite_db(() -> SqliteDb raise?, (SqliteDb) -> R raise?) -> R raise?
+
+// Errors
+
+// Types and methods
+type SqliteCursor
+pub fn SqliteCursor::col_count(Self) -> Int32
+pub fn SqliteCursor::col_name(Self, Int32) -> String
+pub fn SqliteCursor::get_bool(Self, Int32) -> Bool raise @exec.DecodeError
+pub fn SqliteCursor::get_bytes(Self, Int32) -> Bytes raise @exec.DecodeError
+pub fn SqliteCursor::get_double(Self, Int32) -> Double raise @exec.DecodeError
+pub fn SqliteCursor::get_int(Self, Int32) -> Int32 raise @exec.DecodeError
+pub fn SqliteCursor::get_int64(Self, Int32) -> Int64 raise @exec.DecodeError
+pub fn SqliteCursor::get_string(Self, Int32) -> String raise @exec.DecodeError
+pub fn SqliteCursor::get_uint64(Self, Int32) -> UInt64 raise @exec.DecodeError
+pub fn SqliteCursor::get_value(Self, Int32) -> @ast.SqlValue raise @exec.DecodeError
+pub fn SqliteCursor::is_null(Self, Int32) -> Bool
+pub impl @exec.RowCursor for SqliteCursor
+
+type SqliteDb
+pub fn SqliteDb::close(Self) -> Unit
+pub fn SqliteDb::exec_raw(Self, String) -> Unit raise @exec.ExecError
+pub fn SqliteDb::is_closed(Self) -> Bool
+pub fn SqliteDb::open(String) -> Self raise @exec.ExecError
+pub fn SqliteDb::open_memory() -> Self raise @exec.ExecError
+pub fn[R] SqliteDb::query_cursor_sql(Self, String, Array[@ast.SqlValue], (SqliteCursor) -> R raise @exec.DecodeError) -> Array[R] raise @exec.ExecError
+pub impl @exec.Executor for SqliteDb
+
+// Type aliases
+
+// Traits

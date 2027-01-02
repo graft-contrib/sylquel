@@ -1,0 +1,734 @@
+///|
+/// Marker trait for SQL numeric value types permitted in arithmetic (`+`, `-`,
+/// `*`, `/`, `.add`, `.sub`, `.mul`, `.div`, `.mod`) and numeric aggregates
+/// (`.sum`, `.sum_opt`, `.avg`, `.avg_opt`).
+pub trait SqlNum {
+  is_sql_num(Self) -> Bool
+}
+
+///|
+pub impl SqlNum for Int32 with is_sql_num(_) {
+  true
+}
+
+///|
+pub impl SqlNum for Int64 with is_sql_num(_) {
+  true
+}
+
+///|
+pub impl SqlNum for UInt64 with is_sql_num(_) {
+  true
+}
+
+///|
+pub impl SqlNum for Double with is_sql_num(_) {
+  true
+}
+
+///|
+pub impl[T : SqlNum] SqlNum for T? with is_sql_num(x) {
+  match x {
+    Some(v) => T::is_sql_num(v)
+    None => true
+  }
+}
+
+///|
+/// Extracts the SQL semantic kind of any comparison/arithmetic operand:
+/// `Expr[_, K]`, `@dsl.Expr[_, K]`, `@dsl.TypedCol[_]`, or raw scalar value.
+pub type OperandKind[Rhs] = match Rhs {
+  Expr[_, K] => K
+  @dsl.Expr[_, K] => K
+  @dsl.TypedCol[_] => @dsl.Col
+  _ => @dsl.Scalar
+}
+
+///|
+/// Extracts the underlying SQL value type of any comparison/arithmetic operand.
+pub type OperandVal[Rhs] = match Rhs {
+  Expr[V, _] => V
+  @dsl.Expr[V, _] => V
+  @dsl.TypedCol[V] => V
+  _ => Rhs
+}
+
+///|
+/// Extracts the underlying SQL value type of an `AggCol` arithmetic operand.
+pub type AggOperandVal[Rhs] = match Rhs {
+  AggCol[V] => V
+  _ => Rhs
+}
+
+///|
+/// Propagates SQL nullability across binary arithmetic operands without double-wrapping.
+pub type ArithOut[A, B] = match (A, B) {
+  (Option[_], _) => A
+  (_, Option[_]) => B
+  _ => A
+}
+
+///|
+/// Recursively verifies that semantic kind `K` contains no `@dsl.Agg` leaves.
+pub type NoAgg[K] = match K {
+  @dsl.Agg => false
+  @dsl.Combined[L, R] => match NoAgg[L] {
+    true => NoAgg[R]
+    _ => false
+  }
+  _ => true
+}
+
+///|
+/// Recursively verifies that semantic kind `K` is valid in `WHERE`, `ON`, and
+/// `GROUP BY` (contains neither `@dsl.Agg` nor `@dsl.Win`).
+pub type IsFilterable[K] = match K {
+  @dsl.Agg => false
+  @dsl.Win => false
+  @dsl.Combined[L, R] => match IsFilterable[L] {
+    true => IsFilterable[R]
+    _ => false
+  }
+  _ => true
+}
+
+///|
+/// Recursively verifies that semantic kind `K` is valid in `HAVING`
+/// (contains no `@dsl.Win`).
+pub type IsHavingAllowed[K] = match K {
+  @dsl.Win => false
+  @dsl.Combined[L, R] => match IsHavingAllowed[L] {
+    true => IsHavingAllowed[R]
+    _ => false
+  }
+  _ => true
+}
+
+///|
+/// Computes the projected `NamedTuple` row schema for an ungrouped `RowQuery::select`,
+/// rejecting aggregate expressions (`@dsl.Agg`) and raw `AggCol` values at compile time.
+pub type SelectRow[P] = match P {
+  #() => #()
+  #(K : Expr[V, Kind], ..Rest) => match NoAgg[Kind] {
+    true => #(K : V, ..SelectRow[Rest])
+    _ => CompileError["aggregate expression in column '", K, "' requires .group_by(...) or .group_all() before .select(...)"]
+  }
+  #(K : @dsl.Expr[V, Kind], ..Rest) => match NoAgg[Kind] {
+    true => #(K : V, ..SelectRow[Rest])
+    _ => CompileError["aggregate expression in column '", K, "' requires .group_by(...) or .group_all() before .select(...)"]
+  }
+  #(K : @dsl.TypedCol[V], ..Rest) => #(K : V, ..SelectRow[Rest])
+  #(
+    K : AggCol[_],
+    .._
+  ) => CompileError["cannot select ungrouped column '", K, "' directly; wrap in .sum()/.avg()/.min()/.max()/.count()"]
+  _ => CompileError["select projection must be a NamedTuple of sylquel expressions, got ", P]
+}
+
+///|
+/// Computes the grouped-key `NamedTuple` schema for `RowQuery::group_by`,
+/// rejecting aggregate (`@dsl.Agg`) and window (`@dsl.Win`) expressions at compile time.
+pub type ScalarRow[P] = match P {
+  #() => #()
+  #(K : Expr[V, Kind], ..Rest) => match IsFilterable[Kind] {
+    true => #(K : V, ..ScalarRow[Rest])
+    _ => CompileError["group_by key '", K, "' cannot contain aggregate or window expressions"]
+  }
+  #(K : @dsl.Expr[V, Kind], ..Rest) => match IsFilterable[Kind] {
+    true => #(K : V, ..ScalarRow[Rest])
+    _ => CompileError["group_by key '", K, "' cannot contain aggregate or window expressions"]
+  }
+  #(K : @dsl.TypedCol[V], ..Rest) => #(K : V, ..ScalarRow[Rest])
+  _ => CompileError["group_by must return a NamedTuple of filterable expressions, got ", P]
+}
+
+///|
+/// Computes the projected `NamedTuple` row schema for `GroupedRowQuery::select`,
+/// rejecting unaggregated `AggCol` columns at compile time.
+pub type GroupedSelectRow[P] = match P {
+  #() => #()
+  #(K : Expr[V, _], ..Rest) => #(K : V, ..GroupedSelectRow[Rest])
+  #(K : @dsl.Expr[V, _], ..Rest) => #(K : V, ..GroupedSelectRow[Rest])
+  #(K : @dsl.TypedCol[V], ..Rest) => #(K : V, ..GroupedSelectRow[Rest])
+  #(
+    K : AggCol[_],
+    .._
+  ) => CompileError["cannot select ungrouped column '", K, "' directly; wrap in .sum()/.avg()/.min()/.max()/.count()"]
+  _ => CompileError["grouped select projection must be a NamedTuple of expressions, got ", P]
+}
+
+///|
+/// Unified schema-typed SQL expression carrying value type `T` and semantic
+/// kind `K` (`@dsl.Col`, `@dsl.Scalar`, `@dsl.Agg`, `@dsl.Win`, or `@dsl.Combined`).
+struct Expr[T, K] {
+  ast : @ast.SqlExpr
+  kind : K
+  order_ast : @ast.SqlExpr?
+  _ty : T?
+}
+
+///|
+/// Aggregate-only handle exposed for pre-group source columns inside
+/// `GroupedRowQuery::having` and `GroupedRowQuery::select`.
+/// Cannot be selected directly or used in comparisons without first applying
+/// an aggregate (`.sum()`, `.avg()`, `.min()`, `.max()`, `.count()`, `.count_distinct()`).
+struct AggCol[T] {
+  ast : @ast.SqlExpr
+  _ty : T?
+}
+
+///|
+/// Entry token for fluent `CASE WHEN ... THEN ... ELSE ... END` expressions.
+pub struct CaseStart {}
+
+///|
+/// Fluent `CASE WHEN` builder accumulating branches while tracking unified
+/// output type `T` and combined SQL semantic kind `K`.
+struct CaseBuilder[T, K] {
+  branches : Array[(@ast.SqlExpr, @ast.SqlExpr)]
+  kind : K
+  _ty : T?
+}
+
+///|
+fn binary_op_from_tag(tag : Int) -> @ast.BinaryOp {
+  match tag {
+    0 => @ast.BinaryOp::Eq
+    1 => @ast.BinaryOp::Ne
+    2 => @ast.BinaryOp::Lt
+    3 => @ast.BinaryOp::Le
+    4 => @ast.BinaryOp::Gt
+    5 => @ast.BinaryOp::Ge
+    6 => @ast.BinaryOp::Add
+    7 => @ast.BinaryOp::Sub
+    8 => @ast.BinaryOp::Mul
+    9 => @ast.BinaryOp::Div
+    10 => @ast.BinaryOp::Mod
+    11 => @ast.BinaryOp::Concat
+    12 => @ast.BinaryOp::And
+    _ => @ast.BinaryOp::Or
+  }
+}
+
+///|
+/// Phantom unification witness ensuring two SQL operands share the same base type.
+#doc(hidden)
+pub fn[T] same_base_type_witness(a : T?, b : T?) -> Unit {
+  ignore(a)
+  ignore(b)
+}
+
+///|
+/// Phantom witness enforcing `T : SqlNum` inside monomorphized methods.
+#doc(hidden)
+pub fn[T : SqlNum] sql_num_witness(x : T?) -> Unit {
+  if x is Some(v) {
+    ignore(T::is_sql_num(v))
+  }
+}
+
+///|
+/// Internal constructor lifting a validated `@ast.SqlExpr` into `Expr[T, K]`.
+#doc(hidden)
+pub fn[T, K] expr_from_ast(
+  ast : @ast.SqlExpr,
+  kind : K,
+  order_ast? : @ast.SqlExpr,
+) -> Expr[T, K] {
+  { ast, kind, order_ast, _ty: None, }
+}
+
+///|
+/// Internal constructor lifting a `@ast.SqlExpr` into `AggCol[T]`.
+#doc(hidden)
+pub fn[T] agg_col_from_ast(ast : @ast.SqlExpr) -> AggCol[T] {
+  { ast, _ty: None, }
+}
+
+///|
+#doc(hidden)
+pub fn[T, V, K1, K2] expr_cmp_expr(
+  lhs : Expr[T, K1],
+  op : Int,
+  rhs : Expr[V, K2],
+) -> Expr[Bool, @dsl.Combined[K1, K2]] {
+  {
+    ast: @ast.Binary(lhs.ast, binary_op_from_tag(op), rhs.ast),
+    kind: { left: lhs.kind, right: rhs.kind, },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, V, K1, K2] expr_cmp_dsl(
+  lhs : Expr[T, K1],
+  op : Int,
+  rhs : @dsl.Expr[V, K2],
+) -> Expr[Bool, @dsl.Combined[K1, K2]] {
+  {
+    ast: @ast.Binary(lhs.ast, binary_op_from_tag(op), rhs.to_ast()),
+    kind: { left: lhs.kind, right: rhs.kind(), },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, V, K1] expr_cmp_tcol(
+  lhs : Expr[T, K1],
+  op : Int,
+  rhs : @dsl.TypedCol[V],
+) -> Expr[Bool, @dsl.Combined[K1, @dsl.Col]] {
+  {
+    ast: @ast.Binary(lhs.ast, binary_op_from_tag(op), rhs.to_ast()),
+    kind: { left: lhs.kind, right: @dsl.Col::{ }, },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, K1, V : @exec.ToSql] expr_cmp_val(
+  lhs : Expr[T, K1],
+  op : Int,
+  v : V,
+) -> Expr[Bool, @dsl.Combined[K1, @dsl.Scalar]] {
+  {
+    ast: @ast.Binary(lhs.ast, binary_op_from_tag(op), @ast.Param(v.to_sql())),
+    kind: { left: lhs.kind, right: @dsl.Scalar::{ }, },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, V, Out, K1, K2] expr_bin_expr(
+  lhs : Expr[T, K1],
+  op : Int,
+  rhs : Expr[V, K2],
+  _out : Out?,
+) -> Expr[Out, @dsl.Combined[K1, K2]] {
+  {
+    ast: @ast.Binary(lhs.ast, binary_op_from_tag(op), rhs.ast),
+    kind: { left: lhs.kind, right: rhs.kind, },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, V, Out, K1, K2] expr_bin_dsl(
+  lhs : Expr[T, K1],
+  op : Int,
+  rhs : @dsl.Expr[V, K2],
+  _out : Out?,
+) -> Expr[Out, @dsl.Combined[K1, K2]] {
+  {
+    ast: @ast.Binary(lhs.ast, binary_op_from_tag(op), rhs.to_ast()),
+    kind: { left: lhs.kind, right: rhs.kind(), },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, V, Out, K1] expr_bin_tcol(
+  lhs : Expr[T, K1],
+  op : Int,
+  rhs : @dsl.TypedCol[V],
+  _out : Out?,
+) -> Expr[Out, @dsl.Combined[K1, @dsl.Col]] {
+  {
+    ast: @ast.Binary(lhs.ast, binary_op_from_tag(op), rhs.to_ast()),
+    kind: { left: lhs.kind, right: @dsl.Col::{ }, },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, Out, K1, V : @exec.ToSql] expr_bin_val(
+  lhs : Expr[T, K1],
+  op : Int,
+  v : V,
+  _out : Out?,
+) -> Expr[Out, @dsl.Combined[K1, @dsl.Scalar]] {
+  {
+    ast: @ast.Binary(lhs.ast, binary_op_from_tag(op), @ast.Param(v.to_sql())),
+    kind: { left: lhs.kind, right: @dsl.Scalar::{ }, },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, K1, K2] expr_coalesce_expr(
+  lhs : Expr[T?, K1],
+  rhs : Expr[T, K2],
+) -> Expr[T, @dsl.Combined[K1, K2]] {
+  {
+    ast: @ast.Func(name="COALESCE", args=[lhs.ast, rhs.ast], distinct=false),
+    kind: { left: lhs.kind, right: rhs.kind, },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, K1, K2] expr_coalesce_dsl(
+  lhs : Expr[T?, K1],
+  rhs : @dsl.Expr[T, K2],
+) -> Expr[T, @dsl.Combined[K1, K2]] {
+  {
+    ast: @ast.Func(
+      name="COALESCE",
+      args=[lhs.ast, rhs.to_ast()],
+      distinct=false,
+    ),
+    kind: { left: lhs.kind, right: rhs.kind(), },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, K1] expr_coalesce_tcol(
+  lhs : Expr[T?, K1],
+  rhs : @dsl.TypedCol[T],
+) -> Expr[T, @dsl.Combined[K1, @dsl.Col]] {
+  {
+    ast: @ast.Func(
+      name="COALESCE",
+      args=[lhs.ast, rhs.to_ast()],
+      distinct=false,
+    ),
+    kind: { left: lhs.kind, right: @dsl.Col::{ }, },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T : @exec.ToSql, K1] expr_coalesce_val(
+  lhs : Expr[T?, K1],
+  v : T,
+) -> Expr[T, @dsl.Combined[K1, @dsl.Scalar]] {
+  {
+    ast: @ast.Func(
+      name="COALESCE",
+      args=[lhs.ast, @ast.Param(v.to_sql())],
+      distinct=false,
+    ),
+    kind: { left: lhs.kind, right: @dsl.Scalar::{ }, },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, K, Out] expr_agg_fn(
+  self : Expr[T, K],
+  name : String,
+  distinct : Bool,
+  _out : Out?,
+) -> Expr[Out, @dsl.Agg] {
+  {
+    ast: @ast.Func(name~, args=[self.ast], distinct~),
+    kind: @dsl.Agg::{ },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, Out] agg_col_fn(
+  self : AggCol[T],
+  name : String,
+  distinct : Bool,
+  _out : Out?,
+) -> Expr[Out, @dsl.Agg] {
+  {
+    ast: @ast.Func(name~, args=[self.ast], distinct~),
+    kind: @dsl.Agg::{ },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, V, Out] agg_col_bin_agg(
+  lhs : AggCol[T],
+  op : Int,
+  rhs : AggCol[V],
+  _out : Out?,
+) -> AggCol[Out] {
+  { ast: @ast.Binary(lhs.ast, binary_op_from_tag(op), rhs.ast), _ty: None, }
+}
+
+///|
+#doc(hidden)
+pub fn[T, Out, V : @exec.ToSql] agg_col_bin_val(
+  lhs : AggCol[T],
+  op : Int,
+  v : V,
+  _out : Out?,
+) -> AggCol[Out] {
+  {
+    ast: @ast.Binary(lhs.ast, binary_op_from_tag(op), @ast.Param(v.to_sql())),
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T] agg_col_coalesce_agg(lhs : AggCol[T?], rhs : AggCol[T]) -> AggCol[T] {
+  {
+    ast: @ast.Func(name="COALESCE", args=[lhs.ast, rhs.ast], distinct=false),
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T : @exec.ToSql] agg_col_coalesce_val(
+  lhs : AggCol[T?],
+  v : T,
+) -> AggCol[T] {
+  {
+    ast: @ast.Func(
+      name="COALESCE",
+      args=[lhs.ast, @ast.Param(v.to_sql())],
+      distinct=false,
+    ),
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, CK, VK] case_start_push(
+  cond : Expr[Bool, CK],
+  val_ast : @ast.SqlExpr,
+  val_kind : VK,
+  _ty : T?,
+) -> CaseBuilder[T, @dsl.Combined[CK, VK]] {
+  {
+    branches: [(cond.ast, val_ast)],
+    kind: { left: cond.kind, right: val_kind, },
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, K, CK, VK] case_builder_push(
+  self : CaseBuilder[T, K],
+  cond : Expr[Bool, CK],
+  val_ast : @ast.SqlExpr,
+  val_kind : VK,
+) -> CaseBuilder[T, @dsl.Combined[K, @dsl.Combined[CK, VK]]] {
+  let next = self.branches.copy()
+  next.push((cond.ast, val_ast))
+  {
+    branches: next,
+    kind: { left: self.kind, right: { left: cond.kind, right: val_kind, }, },
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, K, VK] case_builder_else(
+  self : CaseBuilder[T, K],
+  else_ast : @ast.SqlExpr,
+  else_kind : VK,
+) -> Expr[T, @dsl.Combined[K, VK]] {
+  {
+    ast: @ast.Case(operand=None, branches=self.branches, else_=Some(else_ast)),
+    kind: { left: self.kind, right: else_kind, },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[T, K, Out] case_builder_end(
+  self : CaseBuilder[T, K],
+  _out : Out?,
+) -> Expr[Out, K] {
+  {
+    ast: @ast.Case(operand=None, branches=self.branches, else_=None),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[V : @exec.ToSql] sql_val_ast(v : V) -> @ast.SqlExpr {
+  @ast.Param(v.to_sql())
+}
+
+///|
+#doc(hidden)
+pub fn scalar_kind() -> @dsl.Scalar {
+  @dsl.Scalar::{ }
+}
+
+///|
+#doc(hidden)
+pub fn col_kind() -> @dsl.Col {
+  @dsl.Col::{ }
+}
+
+///|
+#doc(hidden)
+pub fn[T, K1, K2, K3] expr_between_raw(
+  self : Expr[T, K1],
+  lo_ast : @ast.SqlExpr,
+  lo_kind : K2,
+  hi_ast : @ast.SqlExpr,
+  hi_kind : K3,
+  negated : Bool,
+) -> Expr[Bool, @dsl.Combined[K1, @dsl.Combined[K2, K3]]] {
+  {
+    ast: @ast.Between(self.ast, lo_ast, hi_ast, negated~),
+    kind: { left: self.kind, right: { left: lo_kind, right: hi_kind, }, },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// Parameterized scalar literal expression (`$1` / `?1`).
+pub fn[T : @exec.ToSql] lit(v : T) -> Expr[T, @dsl.Scalar] {
+  {
+    ast: @ast.Param(v.to_sql()),
+    kind: @dsl.Scalar::{ },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// `COUNT(*)` aggregate expression.
+pub fn count_all() -> Expr[Int64, @dsl.Agg] {
+  {
+    ast: @ast.Func(name="COUNT", args=[@ast.Star(table=None)], distinct=false),
+    kind: @dsl.Agg::{ },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// `ROW_NUMBER()` window function input (call `.over(...)` to produce `@dsl.Win`).
+pub fn row_number() -> Expr[Int64, @dsl.Agg] {
+  {
+    ast: @ast.Func(name="ROW_NUMBER", args=[], distinct=false),
+    kind: @dsl.Agg::{ },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// `RANK()` window function input (call `.over(...)` to produce `@dsl.Win`).
+pub fn rank() -> Expr[Int64, @dsl.Agg] {
+  {
+    ast: @ast.Func(name="RANK", args=[], distinct=false),
+    kind: @dsl.Agg::{ },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// `DENSE_RANK()` window function input (call `.over(...)` to produce `@dsl.Win`).
+pub fn dense_rank() -> Expr[Int64, @dsl.Agg] {
+  {
+    ast: @ast.Func(name="DENSE_RANK", args=[], distinct=false),
+    kind: @dsl.Agg::{ },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// Starts a fluent `CASE WHEN ... THEN ... ELSE ... END` builder.
+pub fn case_() -> CaseStart {
+  CaseStart::{ }
+}
+
+///|
+/// Extracts the underlying `@ast.SqlExpr`.
+pub fn[T, K] Expr::to_ast(self : Expr[T, K]) -> @ast.SqlExpr {
+  self.ast
+}
+
+///|
+/// Returns the phantom semantic kind value carried by this expression.
+pub fn[T, K] Expr::kind(self : Expr[T, K]) -> K {
+  self.kind
+}
+
+///|
+fn[T, K] Expr::order_expr(self : Expr[T, K]) -> @ast.SqlExpr {
+  match self.order_ast {
+    Some(ast) => ast
+    None => self.ast
+  }
+}
+
+///|
+/// Ascending `ORDER BY` item.
+pub fn[T, K] Expr::asc(self : Expr[T, K]) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.order_expr(), dir=Asc)
+}
+
+///|
+/// Descending `ORDER BY` item.
+pub fn[T, K] Expr::desc(self : Expr[T, K]) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.order_expr(), dir=Desc)
+}
+
+///|
+/// Ascending `ORDER BY ... NULLS FIRST`.
+pub fn[T, K] Expr::asc_nulls_first(self : Expr[T, K]) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.order_expr(), dir=Asc, nulls=NullsFirst)
+}
+
+///|
+/// Ascending `ORDER BY ... NULLS LAST`.
+pub fn[T, K] Expr::asc_nulls_last(self : Expr[T, K]) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.order_expr(), dir=Asc, nulls=NullsLast)
+}
+
+///|
+/// Descending `ORDER BY ... NULLS FIRST`.
+pub fn[T, K] Expr::desc_nulls_first(self : Expr[T, K]) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.order_expr(), dir=Desc, nulls=NullsFirst)
+}
+
+///|
+/// Descending `ORDER BY ... NULLS LAST`.
+pub fn[T, K] Expr::desc_nulls_last(self : Expr[T, K]) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.order_expr(), dir=Desc, nulls=NullsLast)
+}

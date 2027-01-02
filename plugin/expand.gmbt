@@ -1,0 +1,762 @@
+///|
+fn dialect_for_name(name : String) -> @ast.Dialect? {
+  match name {
+    "pg" | "postgres" => Some(Postgres)
+    "sqlite" => Some(Sqlite)
+    "mysql" => Some(Mysql)
+    _ => None
+  }
+}
+
+///|
+fn is_sql_tag_name(name : String) -> Bool {
+  name == "sql" || dialect_for_name(name) is Some(_)
+}
+
+///|
+fn dialect_label(d : @ast.Dialect) -> String {
+  match d {
+    Postgres => "Postgres"
+    Sqlite => "Sqlite"
+    Mysql => "Mysql"
+  }
+}
+
+///|
+fn projected_col_name(item : @ast.SelectItem) -> String? {
+  match item.alias_ {
+    Some(al) => Some(al)
+    None =>
+      match item.expr {
+        Column(name~, ..) => Some(name)
+        Star(..) => Some("*")
+        _ => None
+      }
+  }
+}
+
+///|
+fn shift_ascii_case(
+  s : String,
+  lo : Int,
+  hi : Int,
+  delta : Int,
+) -> String {
+  let buf = StringBuilder()
+  let len = s.length()
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = s.code_unit_at(i).to_int()
+    if cu >= lo && cu <= hi {
+      buf.write_char((cu + delta).unsafe_to_char())
+      i += 1
+    } else {
+      let start = i
+      i += 1
+      while i < len {
+        let c2 = s.code_unit_at(i).to_int()
+        if c2 >= lo && c2 <= hi {
+          break
+        }
+        i += 1
+      }
+      buf.write_view(s.clamped_view(start~, end=i))
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn lower_ascii_str(s : String) -> String {
+  shift_ascii_case(s, 0x41, 0x5a, 32)
+}
+
+///|
+fn code_point_slice_at(s : String, i : Int32) -> String {
+  let len = s.length()
+  if i < 0 || i >= len {
+    return ""
+  }
+  let cu = s.code_unit_at(i).to_int()
+  let end = if cu >= 0xd800 &&
+    cu <= 0xdbff &&
+    i + 1 < len &&
+    s.code_unit_at(i + 1).to_int() >= 0xdc00 &&
+    s.code_unit_at(i + 1).to_int() <= 0xdfff {
+    i + 2
+  } else {
+    i + 1
+  }
+  s.clamped_view(start=i, end~).to_owned()
+}
+
+///|
+fn table_attr_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "table",
+    pos=[
+      @schema.AttrKeySpec::new(
+        "table",
+        Str,
+        doc="SQL table name (defaults to lowercased struct name).",
+      ),
+    ],
+    keys=[
+      @schema.AttrKeySpec::new(
+        "pk",
+        FieldRef,
+        doc="Primary key column for `TableMeta`.",
+      ),
+    ],
+  )
+}
+
+///|
+fn from_row_attr_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new("from_row")
+}
+
+///|
+fn expand_attr(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(name~, target~, args~, span~, ..) else {
+    ctx.fail(
+      "sylquel: attribute elaborator requires an item attribute site",
+      span=site.span(),
+    )
+  }
+  guard target is Struct(sdecl) else {
+    ctx.fail("sylquel: #@sylquel.\{name} requires a struct declaration", span~)
+  }
+  let sname = sdecl.name
+  let fields = sdecl.fields
+  if fields.is_empty() {
+    ctx.fail(
+      "sylquel: #@sylquel.\{name} on '\{sname}' requires a record struct with fields",
+      span~,
+    )
+  }
+  let own_pkg = ctx.pkg_name()
+  let sname_id = @elab.Ident::raw(sname)
+  let table_struct_id = @elab.Ident::raw("\{sname}Table")
+  let from_row_ty = @elab.Ident::pkg(EXEC_PKG, "FromRow")
+  let decode_fields = fields.map(
+    fn(f) {
+      let fid = @elab.Ident::raw(f.name)
+      let flit = @elab.Lit::str(f.name)
+      trim_quote(@graft.quote! { $fid: row.decode($flit) })
+    },
+  )
+  let from_row_item = @graft.quote! {
+    pub impl $from_row_ty for $sname_id with fn from_row(row) {
+      $sname_id::{
+        $*(decode_fields, ",\n    "),
+      }
+    }
+  }
+  if name == "from_row" {
+    let parsed = from_row_attr_schema().parse(args, target~, fields~)
+    parsed.record_ide(ctx, target~)
+    return @elab.DeclOut::items(from_row_item, detail="from_row(\{sname})")
+  }
+  if name == "table" {
+    let parsed = table_attr_schema().parse(args, target~, fields~)
+    let table_name = parsed.get_str("table").unwrap_or(lower_ascii_str(sname))
+    let pk_col = parsed.get_str("pk").unwrap_or("id")
+    let mut pk_ty : @elab.Ty? = None
+    for f in fields {
+      if f.name == pk_col {
+        pk_ty = Some(f.ty)
+        break
+      }
+    }
+    guard pk_ty is Some(resolved_pk_ty) else {
+      let pk_span = parsed.value_span("pk").unwrap_or(span)
+      ctx.fail(
+        "sylquel: #@sylquel.table on '\{sname}' references unknown pk column '\{pk_col}'",
+        span=pk_span,
+      )
+    }
+    let table_meta_ty = syl_sym("TableMeta")
+    let typed_col_ty = syl_sym("TypedCol")
+    let pk_ty_q = quote_ty(resolved_pk_ty, own_pkg)
+    let table_lit = @elab.Lit::str(table_name)
+    let pk_lit = @elab.Lit::str(pk_col)
+    let col_lits = fields.map(fn(f) { @elab.Lit::str(f.name) })
+    let meta_decode_fields : Array[@elab.Quote] = []
+    for i, f in fields {
+      let fid = @elab.Ident::raw(f.name)
+      let idx = @elab.Lit::int(i)
+      meta_decode_fields.push(
+        trim_quote(@graft.quote! { $fid: row.decode_at($idx) }),
+      )
+    }
+    let table_meta_item = @graft.quote! {
+      pub fn $sname_id::table_meta() -> $table_meta_ty[$sname_id, $pk_ty_q] {
+        $table_meta_ty::new(
+          $table_lit,
+          $pk_lit,
+          [$*(col_lits, ", ")],
+          row => {
+            $sname_id::{
+              $*(meta_decode_fields, ",\n        "),
+            }
+          },
+        )
+      }
+    }
+    let pk_val_span = parsed.value_span("pk")
+    let table_fields = fields.map(
+      fn(f) {
+        let fid = @elab.Ident::raw(f.name)
+        let fname_q = if f.name == pk_col && pk_val_span is Some(pk_sp) {
+          @elab.Quote::spanned(
+            pk_sp,
+            trim_quote(@graft.quote! { $fid }),
+            caps=@elab.SPAN_CAP_VERIFY,
+            exact=false,
+          )
+        } else {
+          trim_quote(@graft.quote! { $fid })
+        }
+        let fty_q = quote_ty(f.ty, own_pkg)
+        trim_quote(@graft.quote! { $fname_q : $typed_col_ty[$fty_q] })
+      },
+    )
+    let table_struct_item = @graft.quote! {
+      pub struct $table_struct_id {
+        $*(table_fields, "\n  ")
+      }
+    }
+    let col_inits = fields.map(
+      fn(f) {
+        let fid = @elab.Ident::raw(f.name)
+        let flit = @elab.Lit::str(f.name)
+        trim_quote(
+          @graft.quote! { $fid: $typed_col_ty::new($flit, table?=alias_) },
+        )
+      },
+    )
+    let cols_item = @graft.quote! {
+      pub fn $sname_id::cols(alias_? : String) -> $table_struct_id {
+        $table_struct_id::{
+          $*(col_inits, ",\n    "),
+        }
+      }
+    }
+    parsed.record_ide(ctx, target~)
+    return @elab.DeclOut::items(
+      @elab.Quote::items(
+        [from_row_item, table_meta_item, table_struct_item, cols_item],
+      ),
+      detail="table(\{table_name}, pk=\{pk_col})",
+      embedded_language="sql",
+    )
+  }
+  ctx.fail("sylquel: unsupported attribute '\{name}'", span~)
+}
+
+///|
+fn record_term_lsp(
+  ctx : @elab.TermCtx,
+  analysis : LspAnalysis,
+  sym_refs : Array[@elab.SymbolRef],
+) -> Unit {
+  for tok in analysis.tokens {
+    ctx.record_semtok(tok)
+  }
+  for h in analysis.hovers {
+    ctx.record_hover(h)
+  }
+  for r in sym_refs {
+    ctx.record_symref(r)
+  }
+}
+
+///|
+fn recover_broken_sql_term(
+  ctx : @elab.TermCtx,
+  err_msg : String,
+  parts : Array[@elab.TextPart],
+  splices : Array[@elab.Syntax],
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+  expected_fields : Array[@elab.FieldView],
+  expected_inner_name : String?,
+  fallback_span : @elab.Span,
+) -> @elab.TermOut raise @elab.ElabFail {
+  ctx.emit_diag(locate_error_diag(err_msg, parts, fallback_span))
+  let raw_args = splices.map(fn(s) { s.raw })
+  let aliases = collect_partial_aliases(parts, raw_args, false, tables, queries)
+  let analysis = analyze_sql_parts_lsp(
+    parts,
+    tables,
+    aliases,
+    Map([]),
+    expected_fields,
+    expected_inner_name,
+    [],
+    queries~,
+  )
+  let sym_refs = collect_query_symbol_refs(
+    parts,
+    raw_args,
+    false,
+    tables,
+    queries,
+    aliases,
+  )
+  record_term_lsp(ctx, analysis, sym_refs)
+  let token_splice_tys = infer_splice_expected_tys(
+    parts,
+    aliases,
+    tables~,
+    queries~,
+  )
+  let splice_ty_map : Map[Int, @elab.Ty] = Map([])
+  for pair in token_splice_tys {
+    splice_ty_map[pair.0] = pair.1
+  }
+  let keep_splices : Array[@elab.ExprId] = []
+  for i, splice_stx in splices {
+    let exp_ty = splice_ty_map.get(i)
+    let id = try {
+      let elab_e = ctx.elab_expr(splice_stx, expected?=exp_ty)
+      elab_e.id
+    } catch {
+      @elab.ElabFail::Failed(d) => {
+        ctx.emit_diag(d)
+        ctx.error_expr(ty?=exp_ty, span=splice_stx.span)
+      }
+      e => raise e
+    }
+    keep_splices.push(id)
+  }
+  @elab.TermOut::Recovered(
+    fallback_ty=ctx.expected_ty(),
+    keep_splices~,
+    embedded_language=Some("sql"),
+  )
+}
+
+///|
+fn resolve_expected_row_struct(
+  ctx : @elab.TermCtx,
+  stmt : @ast.Statement,
+  span : @elab.Span,
+) -> @elab.StructView? raise @elab.ElabFail {
+  let exp_opt = ctx.expected_ty().map(fn(t) { ctx.zonk(t) })
+  match exp_opt {
+    Some(Meta(id~)) =>
+      if stmt is Select(_) {
+        ctx.postpone_on(
+          @elab.WakeCond::WaitAll([id]),
+          span~,
+          reason="waiting for expected Query[R] type",
+        )
+      } else {
+        None
+      }
+    Some(Named(tref, args)) if tref.name == "Query" && args.length() == 1 => {
+      let inner = ctx.zonk(args[0])
+      match inner {
+        Meta(id~) =>
+          ctx.postpone_on(
+            @elab.WakeCond::WaitAll([id]),
+            known_ty=@elab.Ty::Named(tref, [inner]),
+            span~,
+            reason="waiting for Query[R] row type",
+          )
+        _ =>
+          match ctx.inspect_adt(inner) {
+            Struct(sv) => Some(sv)
+            RejectedMeta(id) =>
+              ctx.postpone_on(
+                @elab.WakeCond::WaitAll([id]),
+                known_ty=@elab.Ty::Named(tref, [inner]),
+                span~,
+                reason="waiting for Query[R] row type",
+              )
+            _ => None
+          }
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn expand_sql_term(
+  ctx : @elab.TermCtx,
+  site : @elab.TermSite,
+) -> @elab.TermOut raise @elab.ElabFail {
+  match site {
+    Expr(name~, span~, ..) =>
+      if name == "select" {
+        ctx.fail(
+          "sylquel: select! { ... } is only supported on 'const' declarations (use sqlite$| / pg$| for inline expressions)",
+          span~,
+        )
+      } else {
+        ctx.fail("sylquel: unsupported expression macro '\{name}'", span~)
+      }
+    Tag(name~, parts~, splices~, span~, ..) => {
+      guard is_sql_tag_name(name) else {
+        ctx.fail("sylquel: unsupported macro/tag name '\{name}'", span~)
+      }
+      let pinned_dialect = dialect_for_name(name)
+      let own_pkg = ctx.pkg_name()
+      let decls = ctx.pkg_decls()
+      let tables = build_table_schemas(decls, own_pkg~)
+      let queries = build_const_queries(decls, own_pkg~)
+      let raw_splice_srcs = splices.map(fn(s) { s.raw })
+      let (sql_text, _) = join_parts_with_placeholders(parts, splices.length())
+      let stmt = @ast.parse_statement(sql_text) catch {
+        e =>
+          return recover_broken_sql_term(
+            ctx,
+            "sylquel SQL parse error: \{e}",
+            parts,
+            splices,
+            tables,
+            queries,
+            [],
+            None,
+            span,
+          )
+      }
+      @ast.verify_statement(stmt) catch {
+        e =>
+          return recover_broken_sql_term(
+            ctx,
+            "sylquel SQL semantic error: \{e}",
+            parts,
+            splices,
+            tables,
+            queries,
+            [],
+            None,
+            span,
+          )
+      }
+      let row_struct = resolve_expected_row_struct(ctx, stmt, span)
+      let expected_fields = match row_struct {
+        Some(sv) => sv.fields
+        None => []
+      }
+      let expected_inner_name = match row_struct {
+        Some(sv) => Some(sv.name)
+        None => None
+      }
+      let field_names = expected_fields.map(fn(f) { f.name })
+      let mut decoder_fields : Array[(String, Int32)]? = None
+      if !field_names.is_empty() && stmt is Select(sel) {
+        let mut saw_star = false
+        let cols : Array[String] = []
+        for item in sel.items {
+          match projected_col_name(item) {
+            Some("*") => saw_star = true
+            Some(col) => {
+              if !field_names.contains(col) {
+                let ty_name = expected_inner_name.unwrap_or("row struct")
+                return recover_broken_sql_term(
+                  ctx,
+                  "sylquel column '\{col}' does not exist on '\{ty_name}'",
+                  parts,
+                  splices,
+                  tables,
+                  queries,
+                  expected_fields,
+                  expected_inner_name,
+                  span,
+                )
+              }
+              cols.push(col)
+            }
+            None => ()
+          }
+        }
+        if saw_star {
+          let pairs : Array[(String, Int32)] = []
+          for i, fnm in field_names {
+            pairs.push((fnm, i))
+          }
+          decoder_fields = Some(pairs)
+        } else if cols.length() == field_names.length() {
+          let pairs : Array[(String, Int32)] = []
+          let mut all_present = true
+          for fnm in field_names {
+            let mut found_idx : Int32 = -1
+            for i, col in cols {
+              if col == fnm {
+                found_idx = i
+                break
+              }
+            }
+            if found_idx < 0 {
+              all_present = false
+              break
+            }
+            pairs.push((fnm, found_idx))
+          }
+          if all_present {
+            decoder_fields = Some(pairs)
+          }
+        }
+      }
+      let aliases = collect_stmt_aliases(stmt, tables)
+      bind_subquery_aliases(parts, raw_splice_srcs, queries, aliases)
+      // Infer splice expected types from AST first, then fill gaps from token context
+      let splice_ty_map = infer_stmt_placeholder_tys(stmt, tables)
+      for pair in infer_splice_expected_tys(parts, aliases, tables~, queries~) {
+        if !splice_ty_map.contains(pair.0) {
+          splice_ty_map[pair.0] = pair.1
+        }
+      }
+      let elab_splices : Array[@elab.ElabExpr] = []
+      for i, splice_stx in splices {
+        let expected = splice_ty_map.get(i)
+        elab_splices.push(ctx.elab_expr(splice_stx, expected?))
+      }
+      // Build hygienic Quote with pre-elaborated ExprId splices and Ident::pkg
+      let to_sql_ty = syl_sym("ToSql")
+      let from_cursor_ty = syl_sym("FromCursor")
+      let query_ty = syl_sym("Query")
+      let dialect_ty = syl_sym("Dialect")
+      let param_exprs = elab_splices.map(
+        fn(elab_e) {
+          let expr_id = elab_e.id
+          trim_quote(@graft.quote! { $to_sql_ty::to_sql($expr_id) })
+        },
+      )
+      let params_q = trim_quote(@graft.quote! { [$*(param_exprs, ", ")] })
+      let make_cursor_decoder = fn(
+        pairs : Array[(String, Int32)],
+      ) -> @elab.Quote {
+        let field_inits = pairs.map(
+          fn(p) {
+            let fid = @elab.Ident::raw(p.0)
+            let idx = p.1
+            trim_quote(
+              @graft.quote! { $fid: $from_cursor_ty::from_cursor(cur, $idx) },
+            )
+          },
+        )
+        match row_struct {
+          Some(sv) => {
+            let row_ty_id = if !sv.pkg.is_empty() && sv.pkg != own_pkg {
+              @elab.Ident::pkg(sv.pkg, sv.name)
+            } else {
+              @elab.Ident::raw(sv.name)
+            }
+            @graft.quote! {
+              cur => {
+                $row_ty_id::{
+                  $*(field_inits, ",\n    "),
+                }
+              }
+            }
+          }
+          None =>
+            @graft.quote! {
+              cur => {
+                {
+                  $*(field_inits, ",\n    "),
+                }
+              }
+            }
+        }
+      }
+      let (quote, detail) = match pinned_dialect {
+        Some(dialect) => {
+          let sql_lit = @elab.Lit::str(@ast.render_statement(stmt, dialect).sql)
+          let q = match decoder_fields {
+            Some(pairs) => {
+              let decoder = make_cursor_decoder(pairs)
+              @graft.quote! {
+                $query_ty::from_cursor(
+                  $sql_lit,
+                  $params_q,
+                  $decoder,
+                )
+              }
+            }
+            None =>
+              @graft.quote! {
+                $query_ty::from_sql_row($sql_lit, $params_q)
+              }
+          }
+          (q, "\{dialect_label(dialect)}, \{elab_splices.length()} param(s)")
+        }
+        None => {
+          let pg_lit = @elab.Lit::str(@ast.render_statement(stmt, Postgres).sql)
+          let sq_lit = @elab.Lit::str(@ast.render_statement(stmt, Sqlite).sql)
+          let my_lit = @elab.Lit::str(@ast.render_statement(stmt, Mysql).sql)
+          let dialect_fn = @graft.quote! {
+            d => match d {
+              $dialect_ty::Postgres => $pg_lit
+              $dialect_ty::Sqlite => $sq_lit
+              $dialect_ty::Mysql => $my_lit
+            }
+          }
+          let q = match decoder_fields {
+            Some(pairs) => {
+              let decoder = make_cursor_decoder(pairs)
+              @graft.quote! {
+                $query_ty::from_dialect_cursor(
+                  $dialect_fn,
+                  $params_q,
+                  $decoder,
+                )
+              }
+            }
+            None =>
+              @graft.quote! {
+                $query_ty::from_dialect_sql_row(
+                  $dialect_fn,
+                  $params_q,
+                )
+              }
+          }
+          (q, "Multi-dialect, \{elab_splices.length()} param(s)")
+        }
+      }
+      let (param_tys, ret_cols) = infer_stmt_hover_types(stmt, tables)
+      let analysis = analyze_sql_parts_lsp(
+        parts,
+        tables,
+        aliases,
+        param_tys,
+        expected_fields,
+        expected_inner_name,
+        ret_cols,
+        queries~,
+      )
+      let sym_refs = collect_query_symbol_refs(
+        parts,
+        raw_splice_srcs,
+        false,
+        tables,
+        queries,
+        aliases,
+      )
+      record_term_lsp(ctx, analysis, sym_refs)
+      @elab.TermOut::Quoted(
+        quote~,
+        ty=ctx.expected_ty(),
+        detail~,
+        embedded_language=Some("sql"),
+      )
+    }
+  }
+}
+
+///|
+#graft.decl_elab("table")
+pub fn elab_table_decl(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  expand_attr(ctx, site)
+}
+
+///|
+#graft.decl_elab("from_row")
+pub fn elab_from_row_decl(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  expand_attr(ctx, site)
+}
+
+///|
+#graft.decl_elab("select")
+pub fn elab_select_decl(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  expand_const_query(ctx, site)
+}
+
+///|
+#graft.decl_elab("sql")
+pub fn elab_sql_decl(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  expand_const_query(ctx, site)
+}
+
+///|
+#graft.decl_elab("pg")
+pub fn elab_pg_decl(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  expand_const_query(ctx, site)
+}
+
+///|
+#graft.decl_elab("sqlite")
+pub fn elab_sqlite_decl(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  expand_const_query(ctx, site)
+}
+
+///|
+#graft.decl_elab("mysql")
+pub fn elab_mysql_decl(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  expand_const_query(ctx, site)
+}
+
+///|
+#graft.term_elab("select")
+pub fn elab_select_term(
+  ctx : @elab.TermCtx,
+  site : @elab.TermSite,
+) -> @elab.TermOut raise @elab.ElabFail {
+  expand_sql_term(ctx, site)
+}
+
+///|
+#graft.term_elab("sql")
+pub fn elab_sql_term(
+  ctx : @elab.TermCtx,
+  site : @elab.TermSite,
+) -> @elab.TermOut raise @elab.ElabFail {
+  expand_sql_term(ctx, site)
+}
+
+///|
+#graft.term_elab("pg")
+pub fn elab_pg_term(
+  ctx : @elab.TermCtx,
+  site : @elab.TermSite,
+) -> @elab.TermOut raise @elab.ElabFail {
+  expand_sql_term(ctx, site)
+}
+
+///|
+#graft.term_elab("sqlite")
+pub fn elab_sqlite_term(
+  ctx : @elab.TermCtx,
+  site : @elab.TermSite,
+) -> @elab.TermOut raise @elab.ElabFail {
+  expand_sql_term(ctx, site)
+}
+
+///|
+#graft.term_elab("mysql")
+pub fn elab_mysql_term(
+  ctx : @elab.TermCtx,
+  site : @elab.TermSite,
+) -> @elab.TermOut raise @elab.ElabFail {
+  expand_sql_term(ctx, site)
+}

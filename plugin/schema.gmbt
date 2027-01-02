@@ -1,0 +1,1316 @@
+///|
+const SYLQUEL_PKG : String = "graft-contrib/sylquel"
+
+///|
+const EXEC_PKG : String = "graft-contrib/sylquel/exec"
+
+///|
+priv struct TableSchema {
+  struct_name : String
+  pkg : String
+  pkg_alias : String?
+  pk_col : String?
+  cols : Array[(String, @elab.Ty)]
+}
+
+///|
+priv struct ConstQueryInfo {
+  name : String
+  pkg : String
+  pkg_alias : String?
+  is_select_dsl : Bool
+  parts : Array[@elab.TextPart]
+  splices : Array[String]
+}
+
+///|
+fn pkg_short_name(pkg : String) -> String {
+  let len = pkg.length()
+  let mut last_slash : Int32 = -1
+  for i in 0..<len {
+    if pkg.code_unit_at(i).to_int() == 0x2f {
+      last_slash = i
+    }
+  }
+  if last_slash >= 0 && last_slash + 1 < len {
+    pkg.clamped_view(start=last_slash + 1, end=len).to_owned()
+  } else {
+    pkg
+  }
+}
+
+///|
+fn TableSchema::qualified_type(self : TableSchema) -> String {
+  match self.pkg_alias {
+    Some(a) if !a.is_empty() => "@\{a}.\{self.struct_name}"
+    _ => self.struct_name
+  }
+}
+
+///|
+fn TableSchema::target_pkg(self : TableSchema) -> String {
+  if !self.pkg.is_empty() {
+    self.pkg
+  } else {
+    self.pkg_alias.unwrap_or("")
+  }
+}
+
+///|
+fn find_meta(meta : Array[(String, String)], key : String) -> String? {
+  for entry in meta {
+    if entry.0 == key {
+      return Some(entry.1)
+    }
+  }
+  None
+}
+
+///|
+fn find_decl_attr(
+  attrs : Array[@elab.AttrView],
+  name : String,
+) -> @elab.AttrView? {
+  for a in attrs {
+    if a.name == name {
+      return Some(a)
+    }
+  }
+  None
+}
+
+///|
+fn ConstQueryInfo::qualified_type(self : ConstQueryInfo) -> String {
+  match self.pkg_alias {
+    Some(a) if !a.is_empty() => "@\{a}.\{self.name}"
+    _ => self.name
+  }
+}
+
+///|
+fn ConstQueryInfo::qualified_row_type(self : ConstQueryInfo) -> String {
+  match self.pkg_alias {
+    Some(a) if !a.is_empty() => "@\{a}.\{self.name}Row"
+    _ => "\{self.name}Row"
+  }
+}
+
+///|
+fn ConstQueryInfo::target_pkg(self : ConstQueryInfo) -> String {
+  if !self.pkg.is_empty() {
+    self.pkg
+  } else {
+    self.pkg_alias.unwrap_or("")
+  }
+}
+
+///|
+fn sql_value_ty() -> @elab.Ty {
+  @elab.Ty::Named(@elab.TypeRef::{ pkg: SYLQUEL_PKG, name: "SqlValue", }, [])
+}
+
+///|
+fn int32_ty() -> @elab.Ty {
+  @elab.Ty::Named(@elab.TypeRef::{ pkg: "", name: "Int32", }, [])
+}
+
+///|
+fn is_sql_value_ty(ty : @elab.Ty) -> Bool {
+  match ty {
+    Named(tref, args) => tref.name == "SqlValue" && args.is_empty()
+    _ => false
+  }
+}
+
+///|
+fn is_opt_ty(ty : @elab.Ty) -> Bool {
+  ty is Option(_)
+}
+
+///|
+fn strip_opt_ty(ty : @elab.Ty) -> @elab.Ty {
+  match ty {
+    Option(inner) => inner
+    _ => ty
+  }
+}
+
+///|
+fn lift_opt_ty(ty : @elab.Ty) -> @elab.Ty {
+  match ty {
+    Option(_) => ty
+    t if is_sql_value_ty(t) => t
+    t => Option(t)
+  }
+}
+
+///|
+fn is_float_or_double_ty(ty : @elab.Ty) -> Bool {
+  match strip_opt_ty(ty) {
+    Prim(Double) | Prim(Float) => true
+    Named(tref, args) =>
+      (tref.name == "Double" || tref.name == "Float") && args.is_empty()
+    _ => false
+  }
+}
+
+///|
+fn format_ty_display(ty : @elab.Ty) -> String {
+  match ty {
+    Prim(p) => p.to_source()
+    Option(inner) => "\{format_ty_display(inner)}?"
+    Named(tref, args) => {
+      let head = if tref.pkg == SYLQUEL_PKG {
+        "@sylquel.\{tref.name}"
+      } else if !tref.pkg.is_empty() {
+        "@\{pkg_short_name(tref.pkg)}.\{tref.name}"
+      } else {
+        tref.name
+      }
+      if args.is_empty() {
+        head
+      } else {
+        let rendered = args.map(format_ty_display).join(", ")
+        "\{head}[\{rendered}]"
+      }
+    }
+    Tuple(elems) => {
+      let rendered = elems.map(format_ty_display).join(", ")
+      "(\{rendered})"
+    }
+    NamedTuple(fields) => {
+      let rendered = fields.map(
+        fn(f) { "\{f.0} : \{format_ty_display(f.1)}" },
+      ).join(", ")
+      "#(\{rendered})"
+    }
+    _ => ty.to_source()
+  }
+}
+
+///|
+fn syl_sym(name : String) -> @elab.Ident {
+  @elab.Ident::pkg(SYLQUEL_PKG, name)
+}
+
+///|
+fn trim_quote(q : @elab.Quote) -> @elab.Quote {
+  let nodes = q.nodes.copy()
+  while !nodes.is_empty() {
+    match nodes[0] {
+      Tokens(s) => {
+        let t = s.trim_start().to_owned()
+        if t.is_empty() {
+          ignore(nodes.remove(0))
+        } else {
+          nodes[0] = Tokens(t)
+          break
+        }
+      }
+      _ => break
+    }
+  }
+  while !nodes.is_empty() {
+    let last = nodes.length() - 1
+    match nodes[last] {
+      Tokens(s) => {
+        let t = s.trim_end().to_owned()
+        if t.is_empty() {
+          ignore(nodes.pop())
+        } else {
+          nodes[last] = Tokens(t)
+          break
+        }
+      }
+      _ => break
+    }
+  }
+  { nodes, }
+}
+
+///|
+fn quote_ty(ty : @elab.Ty, own_pkg : String) -> @elab.Quote {
+  match ty {
+    Prim(_) => trim_quote(@graft.quote! { $ty })
+    Option(inner) => {
+      let inner_q = quote_ty(inner, own_pkg)
+      trim_quote(@graft.quote! { $(inner_q)? })
+    }
+    Named(tref, args) => {
+      let head = if !tref.pkg.is_empty() && tref.pkg != own_pkg {
+        @elab.Ident::pkg(tref.pkg, tref.name)
+      } else {
+        @elab.Ident::raw(tref.name)
+      }
+      if args.is_empty() {
+        trim_quote(@graft.quote! { $head })
+      } else {
+        let arg_qs = args.map(fn(a) { quote_ty(a, own_pkg) })
+        trim_quote(@graft.quote! { $head[$*(arg_qs, ", ")] })
+      }
+    }
+    Tuple(elems) => {
+      let elem_qs = elems.map(fn(e) { quote_ty(e, own_pkg) })
+      trim_quote(@graft.quote! { ($*(elem_qs, ", ")) })
+    }
+    NamedTuple(fields) => {
+      let field_qs = fields.map(
+        fn(f) {
+          let fname = @elab.Ident::raw(f.0)
+          let fty = quote_ty(f.1, own_pkg)
+          trim_quote(@graft.quote! { $fname : $fty })
+        },
+      )
+      trim_quote(@graft.quote! { #($*(field_qs, ", ")) })
+    }
+    _ => trim_quote(@graft.quote! { $ty })
+  }
+}
+
+///|
+priv struct ScopeEntry {
+  alias_ : String
+  cols : Array[(String, @elab.Ty)]
+  nullable : Bool
+}
+
+///|
+priv struct ParamCollector {
+  mut next_idx : Int32
+  occurrences : Array[String]
+  inferred_tys : Map[String, @elab.Ty]
+}
+
+///|
+fn ParamCollector::new() -> ParamCollector {
+  { next_idx: 1, occurrences: [], inferred_tys: Map([]), }
+}
+
+///|
+fn ParamCollector::record(
+  self : ParamCollector,
+  name : String,
+  hint_ty : @elab.Ty?,
+) -> Int32 {
+  let idx = self.next_idx
+  self.next_idx += 1
+  self.occurrences.push(name)
+  if hint_ty is Some(t) && !is_sql_value_ty(t) {
+    let base = strip_opt_ty(t)
+    if !self.inferred_tys.contains(name) {
+      self.inferred_tys[name] = base
+    }
+  }
+  idx
+}
+
+///|
+fn upper_ascii_str(s : String) -> String {
+  shift_ascii_case(s, 0x61, 0x7a, -32)
+}
+
+///|
+fn parse_small_int(s : String) -> Int32? {
+  let t = s.trim().to_owned()
+  if t.is_empty() {
+    return None
+  }
+  let mut acc : Int32 = 0
+  for i in 0..<t.length() {
+    let cu = t.code_unit_at(i).to_int()
+    if cu < 0x30 || cu > 0x39 {
+      return None
+    }
+    acc = acc * 10 + (cu - 0x30)
+  }
+  Some(acc)
+}
+
+///|
+fn parse_table_attr_quick(args : @elab.Syntax, default_table : String) -> (
+  String,
+  String?,
+) {
+  let parts = args.split_top_level(",")
+  let mut table_name = default_table
+  let mut pk_col : String? = None
+  for idx, part in parts {
+    let raw = part.raw.trim().to_owned()
+    if raw.is_empty() {
+      continue
+    }
+    let eq_pos = find_char_pos(raw, 0x3d)
+    match eq_pos {
+      Some(eq_i) => {
+        let key = raw.clamped_view(
+          start=0,
+          end=eq_i,
+        ).to_owned().trim().to_owned()
+        let val = raw.clamped_view(
+          start=eq_i + 1,
+          end=raw.length(),
+        ).to_owned().trim().to_owned()
+        if key == "pk" {
+          if unquote_simple_str(val) is Some(s) {
+            pk_col = Some(s)
+          }
+        } else if key == "table" {
+          if unquote_simple_str(val) is Some(s) {
+            table_name = s
+          }
+        }
+      }
+      None =>
+        if idx == 0 {
+          if part.as_str_lit() is Some(s) {
+            table_name = s
+          } else if unquote_simple_str(raw) is Some(s) {
+            table_name = s
+          }
+        }
+    }
+  }
+  (table_name, pk_col)
+}
+
+///|
+fn find_char_pos(s : String, target : Int) -> Int32? {
+  for i in 0..<s.length() {
+    if s.code_unit_at(i).to_int() == target {
+      return Some(i)
+    }
+  }
+  None
+}
+
+///|
+fn unquote_simple_str(raw : String) -> String? {
+  let len = raw.length()
+  if len >= 2 &&
+    raw.code_unit_at(0).to_int() == 0x22 &&
+    raw.code_unit_at(len - 1).to_int() == 0x22 {
+    Some(raw.clamped_view(start=1, end=len - 1).to_owned())
+  } else {
+    None
+  }
+}
+
+///|
+fn build_table_schemas(
+  decls : Array[@elab.DeclView],
+  own_pkg~ : String = "",
+) -> Map[String, TableSchema] {
+  let out : Map[String, TableSchema] = Map([])
+  for d in decls {
+    guard d is Struct(sv) && !sv.fields.is_empty() else { continue }
+    if find_decl_attr(sv.attrs, "table") is Some(attr) {
+      let (tname, explicit_pk) = parse_table_attr_quick(
+        attr.args,
+        lower_ascii_str(sv.name),
+      )
+      let cols = sv.fields.map(fn(f) { (f.name, f.ty) })
+      let pk_col : String? = match explicit_pk {
+        Some(pk) => Some(pk)
+        None => if cols.any(fn(c) { c.0 == "id" }) { Some("id") } else { None }
+      }
+      let pkg_alias : String? = if !sv.pkg.is_empty() && sv.pkg != own_pkg {
+        Some(pkg_short_name(sv.pkg))
+      } else {
+        None
+      }
+      let schema : TableSchema = {
+        struct_name: sv.name,
+        pkg: sv.pkg,
+        pkg_alias,
+        pk_col,
+        cols,
+      }
+      out[lower_ascii_str(tname)] = schema
+    }
+  }
+  out
+}
+
+///|
+fn is_sylquel_const_macro_name(name : String) -> Bool {
+  name == "select" || is_sql_tag_name(name)
+}
+
+///|
+fn build_const_queries(
+  decls : Array[@elab.DeclView],
+  own_pkg~ : String = "",
+) -> Map[String, ConstQueryInfo] {
+  let out : Map[String, ConstQueryInfo] = Map([])
+  for d in decls {
+    guard d is Const(cv) && !cv.name.is_empty() else { continue }
+    let macro_name = find_meta(cv.meta, "graft.macro_name").unwrap_or("")
+    let syl_kind = find_meta(cv.meta, "sylquel.kind").unwrap_or("")
+    let is_syl = is_sylquel_const_macro_name(macro_name) ||
+      syl_kind == "select" ||
+      syl_kind == "sql"
+    if !is_syl {
+      continue
+    }
+    let is_select_dsl = macro_name == "select" || syl_kind == "select"
+    let splices : Array[String] = []
+    let count = match find_meta(cv.meta, "graft.splice_count") {
+      Some(cs) => parse_small_int(cs).unwrap_or(0)
+      None => 0
+    }
+    for i in 0..<count {
+      splices.push(find_meta(cv.meta, "graft.splice_\{i}").unwrap_or(""))
+    }
+    let parts : Array[@elab.TextPart] = if !cv.parts.is_empty() {
+      cv.parts
+    } else if !cv.raw_body.is_empty() {
+      [
+        @elab.TextPart::{
+          site_id: -1,
+          part_idx: 0,
+          text: cv.raw_body,
+          span: cv.span,
+        },
+      ]
+    } else {
+      []
+    }
+    let pkg_alias : String? = match find_meta(cv.meta, "graft.pkg_alias") {
+      Some(a) if !a.is_empty() => Some(a)
+      _ =>
+        if !cv.pkg.is_empty() && cv.pkg != own_pkg {
+          Some(pkg_short_name(cv.pkg))
+        } else {
+          None
+        }
+    }
+    out[cv.name] = {
+      name: cv.name,
+      pkg: cv.pkg,
+      pkg_alias,
+      is_select_dsl,
+      parts,
+      splices,
+    }
+  }
+  out
+}
+
+///|
+fn expand_const_item_to_sql(
+  info : ConstQueryInfo,
+  queries : Map[String, ConstQueryInfo],
+  visiting : Array[String],
+  depth : Int32,
+) -> Result[String, String] {
+  if depth > 8 {
+    return Err("sylquel: subquery interpolation exceeded max depth (8)")
+  }
+  if info.is_select_dsl {
+    translate_select_dsl_parts(
+      info.parts,
+      info.splices,
+      queries,
+      visiting,
+      depth,
+    )
+  } else {
+    expand_query_text(info.parts, info.splices, queries, visiting, depth)
+  }
+}
+
+///|
+fn expand_query_text(
+  parts : Array[@elab.TextPart],
+  args : Array[String],
+  queries : Map[String, ConstQueryInfo],
+  visiting : Array[String],
+  depth : Int32,
+) -> Result[String, String] {
+  if depth > 8 {
+    return Err("sylquel: subquery interpolation exceeded max depth (8)")
+  }
+  let buf = StringBuilder()
+  for i, part in parts {
+    buf.write_string(part.text)
+    if i < args.length() {
+      let qname = args[i].trim().to_owned()
+      if visiting.contains(qname) {
+        return Err("sylquel: cyclic query interpolation referencing '\{qname}'")
+      }
+      match queries.get(qname) {
+        Some(target) => {
+          let next_vis = visiting.copy()
+          next_vis.push(qname)
+          match expand_const_item_to_sql(target, queries, next_vis, depth + 1) {
+            Ok(inner_sql) => buf.write_string(inner_sql)
+            Err(e) => return Err(e)
+          }
+        }
+        None =>
+          return Err(
+            "sylquel: unknown const query '\{qname}' in SQL interpolation",
+          )
+      }
+    }
+  }
+  Ok(buf.to_string())
+}
+
+///|
+fn map_sql_cast_ty(sql_ty : String) -> @elab.Ty {
+  match upper_ascii_str(sql_ty) {
+    "INTEGER" | "BIGINT" | "INT" | "SMALLINT" | "TINYINT" | "INT64" =>
+      @elab.Ty::Prim(Int64)
+    "INT32" => int32_ty()
+    "REAL" | "DOUBLE" | "FLOAT" | "NUMERIC" | "DECIMAL" =>
+      @elab.Ty::Prim(Double)
+    "TEXT" | "VARCHAR" | "CHAR" | "CLOB" => @elab.Ty::Prim(String)
+    "BOOLEAN" | "BOOL" => @elab.Ty::Prim(Bool)
+    "BLOB" | "BYTEA" => @elab.Ty::Prim(Bytes)
+    _ => sql_value_ty()
+  }
+}
+
+///|
+fn find_col_in_scope(
+  scope : Array[ScopeEntry],
+  table : String?,
+  col_name : String,
+) -> Result[@elab.Ty, String] {
+  match table {
+    Some(t) => {
+      let tl = lower_ascii_str(t)
+      let mut found_table = false
+      for entry in scope {
+        if lower_ascii_str(entry.alias_) == tl {
+          found_table = true
+          for c in entry.cols {
+            if c.0 == col_name {
+              return Ok(if entry.nullable { lift_opt_ty(c.1) } else { c.1 })
+            }
+          }
+        }
+      }
+      if !found_table {
+        Err(
+          "sylquel: unknown table or alias '\{t}' referenced by '\{t}.\{col_name}'",
+        )
+      } else {
+        Err("sylquel: unknown column '\{col_name}' on table/alias '\{t}'")
+      }
+    }
+    None => {
+      let matches : Array[(String, @elab.Ty)] = []
+      for entry in scope {
+        for c in entry.cols {
+          if c.0 == col_name {
+            let ty = if entry.nullable { lift_opt_ty(c.1) } else { c.1 }
+            matches.push((entry.alias_, ty))
+          }
+        }
+      }
+      if matches.is_empty() {
+        Err("sylquel: unknown column '\{col_name}' in FROM scope")
+      } else if matches.length() > 1 {
+        let aliases = matches.map(fn(m) { m.0 }).join(", ")
+        Err(
+          "sylquel: ambiguous column '\{col_name}' matches tables/aliases: \{aliases} (qualify with alias.col)",
+        )
+      } else {
+        Ok(matches[0].1)
+      }
+    }
+  }
+}
+
+///|
+fn collect_scope(
+  tref : @ast.TableRef,
+  tables : Map[String, TableSchema],
+  ctes : Map[String, Array[(String, @elab.Ty)]],
+  nullable : Bool,
+) -> Result[Array[ScopeEntry], String] {
+  match tref {
+    Table(name~, alias_~, ..) => {
+      let key = lower_ascii_str(name)
+      let eff_alias = alias_.unwrap_or(name)
+      match ctes.get(key) {
+        Some(cols) => Ok([{ alias_: eff_alias, cols, nullable, }])
+        None =>
+          match tables.get(key) {
+            Some(schema) =>
+              Ok([{ alias_: eff_alias, cols: schema.cols, nullable, }])
+            None =>
+              Err(
+                "sylquel: unknown table '\{name}' (add #@sylquel.table(\"\{name}\", ...) to its struct in this package)",
+              )
+          }
+      }
+    }
+    Subquery(sub, alias_~) =>
+      match infer_select_cols(sub, tables, ctes) {
+        Ok(cols) => Ok([{ alias_, cols, nullable, }])
+        Err(e) => Err(e)
+      }
+    Joined(left~, kind~, right~, ..) => {
+      let (ln, rn) = match kind {
+        Inner | Cross => (nullable, nullable)
+        Left => (nullable, true)
+        Right => (true, nullable)
+        Full => (true, true)
+      }
+      let lscope = match collect_scope(left, tables, ctes, ln) {
+        Ok(s) => s
+        Err(e) => return Err(e)
+      }
+      let rscope = match collect_scope(right, tables, ctes, rn) {
+        Ok(s) => s
+        Err(e) => return Err(e)
+      }
+      for r in rscope {
+        lscope.push(r)
+      }
+      Ok(lscope)
+    }
+  }
+}
+
+///|
+fn infer_expr_ty(
+  expr : @ast.SqlExpr,
+  scope : Array[ScopeEntry],
+  tables : Map[String, TableSchema],
+  ctes : Map[String, Array[(String, @elab.Ty)]],
+  has_group_by : Bool,
+  outer_scope~ : Array[ScopeEntry] = [],
+) -> Result[@elab.Ty, String] {
+  match expr {
+    Column(table~, name~) =>
+      match find_col_in_scope(scope, table, name) {
+        Ok(ty) => Ok(ty)
+        Err(e) =>
+          if !outer_scope.is_empty() {
+            match find_col_in_scope(outer_scope, table, name) {
+              Ok(ty) => Ok(ty)
+              Err(_) => Err(e)
+            }
+          } else {
+            Err(e)
+          }
+      }
+    Literal(v) =>
+      Ok(
+        match v {
+          Int32(_) => int32_ty()
+          Int64(_) => @elab.Ty::Prim(Int64)
+          UInt64(_) => @elab.Ty::Prim(UInt64)
+          Float64(_) => @elab.Ty::Prim(Double)
+          Text(_) => @elab.Ty::Prim(String)
+          Bool(_) => @elab.Ty::Prim(Bool)
+          Bytes(_) => @elab.Ty::Prim(Bytes)
+          Null => sql_value_ty()
+        },
+      )
+    Cast(_, ty_name) => Ok(map_sql_cast_ty(ty_name))
+    Func(name~, args~, ..) => {
+      let up = upper_ascii_str(name)
+      match up {
+        "COUNT" => Ok(@elab.Ty::Prim(Int64))
+        "AVG" => Ok(@elab.Ty::Option(@elab.Ty::Prim(Double)))
+        "SUM" =>
+          if args.is_empty() {
+            Ok(@elab.Ty::Option(@elab.Ty::Prim(Int64)))
+          } else {
+            match infer_expr_ty(
+              args[0],
+              scope,
+              tables,
+              ctes,
+              has_group_by,
+              outer_scope~,
+            ) {
+              Ok(at) =>
+                if is_float_or_double_ty(at) {
+                  Ok(@elab.Ty::Option(@elab.Ty::Prim(Double)))
+                } else if has_group_by && !is_opt_ty(at) {
+                  Ok(@elab.Ty::Prim(Int64))
+                } else {
+                  Ok(@elab.Ty::Option(@elab.Ty::Prim(Int64)))
+                }
+              Err(e) => Err(e)
+            }
+          }
+        "MIN" | "MAX" =>
+          if args.is_empty() {
+            Ok(sql_value_ty())
+          } else {
+            match infer_expr_ty(
+              args[0],
+              scope,
+              tables,
+              ctes,
+              has_group_by,
+              outer_scope~,
+            ) {
+              Ok(at) => Ok(if has_group_by { at } else { lift_opt_ty(at) })
+              Err(e) => Err(e)
+            }
+          }
+        "COALESCE" | "IFNULL" => {
+          let mut any_non_null = false
+          let mut first_base = sql_value_ty()
+          for i, a in args {
+            match infer_expr_ty(
+              a,
+              scope,
+              tables,
+              ctes,
+              has_group_by,
+              outer_scope~,
+            ) {
+              Ok(at) => {
+                if i == 0 {
+                  first_base = strip_opt_ty(at)
+                }
+                if !is_opt_ty(at) && !is_sql_value_ty(at) {
+                  any_non_null = true
+                }
+              }
+              Err(e) => return Err(e)
+            }
+          }
+          Ok(if any_non_null { first_base } else { lift_opt_ty(first_base) })
+        }
+        "LOWER"
+        | "UPPER"
+        | "TRIM"
+        | "LTRIM"
+        | "RTRIM"
+        | "SUBSTR"
+        | "SUBSTRING"
+        | "REPLACE"
+        | "GROUP_CONCAT" =>
+          if args.is_empty() {
+            Ok(@elab.Ty::Prim(String))
+          } else {
+            match infer_expr_ty(
+              args[0],
+              scope,
+              tables,
+              ctes,
+              has_group_by,
+              outer_scope~,
+            ) {
+              Ok(at) =>
+                Ok(
+                  if is_opt_ty(at) {
+                    @elab.Ty::Option(@elab.Ty::Prim(String))
+                  } else {
+                    @elab.Ty::Prim(String)
+                  },
+                )
+              Err(e) => Err(e)
+            }
+          }
+        "ROUND" => Ok(@elab.Ty::Prim(Double))
+        "ABS" =>
+          if args.is_empty() {
+            Ok(@elab.Ty::Prim(Int64))
+          } else {
+            infer_expr_ty(
+              args[0],
+              scope,
+              tables,
+              ctes,
+              has_group_by,
+              outer_scope~,
+            )
+          }
+        _ => Ok(sql_value_ty())
+      }
+    }
+    Binary(l, op, r) =>
+      match op {
+        Eq | Ne | Lt | Le | Gt | Ge | And | Or => Ok(@elab.Ty::Prim(Bool))
+        Concat => Ok(@elab.Ty::Prim(String))
+        Add | Sub | Mul | Div | Mod => {
+          let lt = infer_expr_ty(
+            l,
+            scope,
+            tables,
+            ctes,
+            has_group_by,
+            outer_scope~,
+          ).unwrap_or(@elab.Ty::Prim(Int64))
+          let rt = infer_expr_ty(
+            r,
+            scope,
+            tables,
+            ctes,
+            has_group_by,
+            outer_scope~,
+          ).unwrap_or(@elab.Ty::Prim(Int64))
+          let nullable = is_opt_ty(lt) || is_opt_ty(rt)
+          let base : @elab.Ty = if is_float_or_double_ty(lt) ||
+            is_float_or_double_ty(rt) {
+            @elab.Ty::Prim(Double)
+          } else {
+            @elab.Ty::Prim(Int64)
+          }
+          Ok(if nullable { lift_opt_ty(base) } else { base })
+        }
+      }
+    Unary(Neg, inner) =>
+      infer_expr_ty(inner, scope, tables, ctes, has_group_by, outer_scope~)
+    Unary(Not, _)
+    | IsNull(_, ..)
+    | Exists(_, ..)
+    | InList(_, _, ..)
+    | InSubquery(_, _, ..)
+    | Between(_, _, _, ..)
+    | Like(_, _, ..) => Ok(@elab.Ty::Prim(Bool))
+    Subquery(sub) => {
+      let merged : Array[ScopeEntry] = []
+      for e in outer_scope {
+        merged.push(e)
+      }
+      for e in scope {
+        merged.push(e)
+      }
+      match infer_select_cols_with_outer(sub, tables, ctes, merged) {
+        Ok(cols) if !cols.is_empty() => Ok(lift_opt_ty(cols[0].1))
+        Ok(_) => Ok(sql_value_ty())
+        Err(e) => Err(e)
+      }
+    }
+    Case(branches~, else_~, ..) =>
+      if branches.is_empty() {
+        Ok(sql_value_ty())
+      } else {
+        match infer_expr_ty(
+          branches[0].1,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          outer_scope~,
+        ) {
+          Ok(bt) => Ok(if else_ is Some(_) { bt } else { lift_opt_ty(bt) })
+          Err(e) => Err(e)
+        }
+      }
+    _ => Ok(sql_value_ty())
+  }
+}
+
+///|
+fn check_unique_col_names(
+  cols : Array[(String, @elab.Ty)],
+) -> Result[Unit, String] {
+  let seen : Map[String, Bool] = Map([])
+  for c in cols {
+    if seen.contains(c.0) {
+      return Err(
+        "sylquel: duplicate output column name '\{c.0}' (add an explicit alias)",
+      )
+    }
+    seen[c.0] = true
+  }
+  Ok(())
+}
+
+///|
+fn validate_expr_scope(
+  expr : @ast.SqlExpr,
+  scope : Array[ScopeEntry],
+  tables : Map[String, TableSchema],
+  ctes : Map[String, Array[(String, @elab.Ty)]],
+  outer_scope : Array[ScopeEntry],
+  aliases~ : Array[(String, @elab.Ty)] = [],
+) -> Result[Unit, String] {
+  match expr {
+    Column(table~, name~) =>
+      match find_col_in_scope(scope, table, name) {
+        Ok(_) => Ok(())
+        Err(e) => {
+          if table is None && e.contains("unknown column") {
+            for a in aliases {
+              if a.0 == name {
+                return Ok(())
+              }
+            }
+          }
+          if !outer_scope.is_empty() {
+            match find_col_in_scope(outer_scope, table, name) {
+              Ok(_) => Ok(())
+              Err(_) => Err(e)
+            }
+          } else {
+            Err(e)
+          }
+        }
+      }
+    Unary(_, inner) =>
+      validate_expr_scope(inner, scope, tables, ctes, outer_scope, aliases~)
+    Binary(l, _, r) | Like(l, r, ..) =>
+      match validate_expr_scope(l, scope, tables, ctes, outer_scope, aliases~) {
+        Ok(_) =>
+          validate_expr_scope(r, scope, tables, ctes, outer_scope, aliases~)
+        Err(e) => Err(e)
+      }
+    IsNull(inner, ..) | Cast(inner, _) =>
+      validate_expr_scope(inner, scope, tables, ctes, outer_scope, aliases~)
+    InList(lhs, items, ..) => {
+      match validate_expr_scope(
+        lhs,
+        scope,
+        tables,
+        ctes,
+        outer_scope,
+        aliases~,
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      for it in items {
+        match validate_expr_scope(
+          it,
+          scope,
+          tables,
+          ctes,
+          outer_scope,
+          aliases~,
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    }
+    Between(x, lo, hi, ..) => {
+      match validate_expr_scope(x, scope, tables, ctes, outer_scope, aliases~) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      match validate_expr_scope(
+        lo,
+        scope,
+        tables,
+        ctes,
+        outer_scope,
+        aliases~,
+      ) {
+        Ok(_) =>
+          validate_expr_scope(hi, scope, tables, ctes, outer_scope, aliases~)
+        Err(e) => Err(e)
+      }
+    }
+    Case(operand~, branches~, else_~) => {
+      if operand is Some(op) {
+        match validate_expr_scope(
+          op,
+          scope,
+          tables,
+          ctes,
+          outer_scope,
+          aliases~,
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      for br in branches {
+        match validate_expr_scope(
+          br.0,
+          scope,
+          tables,
+          ctes,
+          outer_scope,
+          aliases~,
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match validate_expr_scope(
+          br.1,
+          scope,
+          tables,
+          ctes,
+          outer_scope,
+          aliases~,
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      match else_ {
+        Some(el) =>
+          validate_expr_scope(el, scope, tables, ctes, outer_scope, aliases~)
+        None => Ok(())
+      }
+    }
+    Func(args~, ..) => {
+      for a in args {
+        match validate_expr_scope(
+          a,
+          scope,
+          tables,
+          ctes,
+          outer_scope,
+          aliases~,
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    }
+    Window(func~, partition_by~, order_by~) => {
+      match validate_expr_scope(
+        func,
+        scope,
+        tables,
+        ctes,
+        outer_scope,
+        aliases~,
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      for p in partition_by {
+        match validate_expr_scope(
+          p,
+          scope,
+          tables,
+          ctes,
+          outer_scope,
+          aliases~,
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      for o in order_by {
+        match validate_expr_scope(
+          o.expr,
+          scope,
+          tables,
+          ctes,
+          outer_scope,
+          aliases~,
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    }
+    Subquery(sub) | Exists(sub, ..) => {
+      let merged : Array[ScopeEntry] = []
+      for e in outer_scope {
+        merged.push(e)
+      }
+      for e in scope {
+        merged.push(e)
+      }
+      match infer_select_cols_with_outer(sub, tables, ctes, merged) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+      }
+    }
+    InSubquery(lhs, sub, ..) => {
+      match validate_expr_scope(
+        lhs,
+        scope,
+        tables,
+        ctes,
+        outer_scope,
+        aliases~,
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      let merged : Array[ScopeEntry] = []
+      for e in outer_scope {
+        merged.push(e)
+      }
+      for e in scope {
+        merged.push(e)
+      }
+      match infer_select_cols_with_outer(sub, tables, ctes, merged) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+      }
+    }
+    _ => Ok(())
+  }
+}
+
+///|
+fn validate_join_ons(
+  tref : @ast.TableRef,
+  tables : Map[String, TableSchema],
+  ctes : Map[String, Array[(String, @elab.Ty)]],
+  outer_scope : Array[ScopeEntry],
+) -> Result[Unit, String] {
+  match tref {
+    Joined(left~, right~, on~, ..) => {
+      match validate_join_ons(left, tables, ctes, outer_scope) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      match validate_join_ons(right, tables, ctes, outer_scope) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      if on is Some(cond) {
+        match collect_scope(tref, tables, ctes, false) {
+          Ok(jscope) =>
+            match validate_expr_scope(cond, jscope, tables, ctes, outer_scope) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    }
+    _ => Ok(())
+  }
+}
+
+///|
+fn infer_select_cols(
+  stmt : @ast.SelectStmt,
+  tables : Map[String, TableSchema],
+  outer_ctes : Map[String, Array[(String, @elab.Ty)]],
+) -> Result[Array[(String, @elab.Ty)], String] {
+  infer_select_cols_with_outer(stmt, tables, outer_ctes, [])
+}
+
+///|
+fn infer_select_cols_with_outer(
+  stmt : @ast.SelectStmt,
+  tables : Map[String, TableSchema],
+  outer_ctes : Map[String, Array[(String, @elab.Ty)]],
+  outer_scope : Array[ScopeEntry],
+) -> Result[Array[(String, @elab.Ty)], String] {
+  let ctes : Map[String, Array[(String, @elab.Ty)]] = Map([])
+  for k, v in outer_ctes {
+    ctes[k] = v
+  }
+  for cte in stmt.ctes {
+    match infer_select_cols_with_outer(cte.query, tables, ctes, outer_scope) {
+      Ok(cols) =>
+        if cte.columns.length() == cols.length() {
+          let renamed : Array[(String, @elab.Ty)] = []
+          for i, c in cols {
+            renamed.push((cte.columns[i], c.1))
+          }
+          ctes[lower_ascii_str(cte.name)] = renamed
+        } else {
+          ctes[lower_ascii_str(cte.name)] = cols
+        }
+      Err(e) => return Err(e)
+    }
+  }
+  let scope : Array[ScopeEntry] = match stmt.from {
+    Some(tref) =>
+      match collect_scope(tref, tables, ctes, false) {
+        Ok(s) =>
+          match validate_join_ons(tref, tables, ctes, outer_scope) {
+            Ok(_) => s
+            Err(e) => return Err(e)
+          }
+        Err(e) => return Err(e)
+      }
+    None => []
+  }
+  if stmt.where_ is Some(w) {
+    match validate_expr_scope(w, scope, tables, ctes, outer_scope) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  for g in stmt.group_by {
+    match validate_expr_scope(g, scope, tables, ctes, outer_scope) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  let has_group_by = !stmt.group_by.is_empty()
+  let out : Array[(String, @elab.Ty)] = []
+  for idx, item in stmt.items {
+    if item.expr is Star(table~) {
+      match table {
+        Some(t) => {
+          let tl = lower_ascii_str(t)
+          let mut matched = false
+          for entry in scope {
+            if lower_ascii_str(entry.alias_) == tl {
+              matched = true
+              for c in entry.cols {
+                out.push(
+                  (c.0, if entry.nullable { lift_opt_ty(c.1) } else { c.1 }),
+                )
+              }
+            }
+          }
+          if !matched {
+            return Err("sylquel: unknown table/alias '\{t}' in '\{t}.*'")
+          }
+        }
+        None =>
+          for entry in scope {
+            for c in entry.cols {
+              out.push(
+                (c.0, if entry.nullable { lift_opt_ty(c.1) } else { c.1 }),
+              )
+            }
+          }
+      }
+      continue
+    }
+    let col_ty = match infer_expr_ty(
+      item.expr,
+      scope,
+      tables,
+      ctes,
+      has_group_by,
+      outer_scope~,
+    ) {
+      Ok(t) => t
+      Err(e) => return Err(e)
+    }
+    let col_name = match projected_col_name(item) {
+      Some(n) => n
+      None => "col_\{idx}"
+    }
+    out.push((col_name, col_ty))
+  }
+  match check_unique_col_names(out) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if stmt.having is Some(h) {
+    match validate_expr_scope(
+      h,
+      scope,
+      tables,
+      ctes,
+      outer_scope,
+      aliases=out,
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  for pair in stmt.set_ops {
+    match infer_select_cols_with_outer(pair.1, tables, ctes, outer_scope) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(out)
+}

@@ -1,0 +1,142 @@
+///|
+pub using @ast {
+  type Dialect,
+  type RenderedSql,
+  type SqlExpr,
+  type SqlParseError,
+  type SqlSemanticError,
+  type SqlValue,
+  type Statement,
+  parse_expr,
+  parse_select,
+  parse_statement,
+  render_expr,
+  render_select,
+  render_statement,
+  verify_select,
+  verify_statement,
+}
+
+///|
+pub using @exec {
+  type DecodeError,
+  type ExecError,
+  type MockExecutor,
+  type Query,
+  type Row,
+  type Session,
+  type TableMeta,
+  trait Executor,
+  trait FromCursor,
+  trait FromRow,
+  trait FromSql,
+  trait RowCursor,
+  trait ToSql,
+  cursor_decode,
+  delete_by_pk,
+  execute,
+  fetch_all,
+  fetch_one,
+  fetch_opt,
+  find_by_pk,
+}
+
+///|
+pub using @dynamic {
+  type SelectBuilder,
+  type InsertBuilder,
+  type UpdateBuilder,
+  type DeleteBuilder,
+}
+
+///|
+pub using @dsl {
+  type DeleteQuery,
+  type Expr,
+  type InsertQuery,
+  type Many,
+  type One,
+  type Subquery,
+  type TypedCol,
+  type UpdateQuery,
+  type Scalar,
+  type Col,
+  type Agg,
+  type Win,
+  type Combined,
+  trait Filterable,
+  trait HavingAllowed,
+  trait SqlKind,
+  lit,
+  sum,
+  sum_opt,
+  avg,
+  avg_opt,
+  min,
+  min_opt,
+  max,
+  max_opt,
+  count,
+  count_all,
+  count_distinct,
+  over,
+  scalar_subquery,
+  insert_into,
+  update_table,
+  delete_from,
+}
+
+///|
+/// Root `using (db : Session)` query and DML runners so consumers importing
+/// only `"graft-contrib/sylquel"` can bind `given db : @sylquel.Session = ...`
+/// without importing `@exec` or `@dsl` separately.
+pub fn[R] run_query(q : Query[R]) using (
+  db : Session,
+) -> Array[R] raise ExecError {
+  db.fetch_all(q)
+}
+
+///|
+pub fn[R] run_one(q : Query[R]) using (db : Session) -> R raise ExecError {
+  db.fetch_one(q)
+}
+
+///|
+pub fn[R] run_opt(q : Query[R]) using (db : Session) -> R? raise ExecError {
+  db.fetch_opt(q)
+}
+
+///|
+pub fn[R, Pk : ToSql] find_by_id(meta : TableMeta[R, Pk], pk : Pk) using (
+  db : Session,
+) -> R? raise ExecError {
+  db.find_by_pk(meta, pk)
+}
+
+///|
+pub fn[R, Pk : ToSql] delete_by_id(meta : TableMeta[R, Pk], pk : Pk) using (
+  db : Session,
+) -> UInt64 raise ExecError {
+  db.delete_by_pk(meta, pk)
+}
+
+///|
+pub fn exec_insert(q : InsertQuery) using (
+  db : Session,
+) -> UInt64 raise ExecError {
+  q.exec(db)
+}
+
+///|
+pub fn exec_update(q : UpdateQuery) using (
+  db : Session,
+) -> UInt64 raise ExecError {
+  q.exec(db)
+}
+
+///|
+pub fn exec_delete(q : DeleteQuery) using (
+  db : Session,
+) -> UInt64 raise ExecError {
+  q.exec(db)
+}

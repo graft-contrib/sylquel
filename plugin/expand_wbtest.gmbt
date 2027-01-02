@@ -1,0 +1,882 @@
+///|
+fn mk_field(name : String, ty : @elab.Ty) -> @elab.FieldView {
+  {
+    name,
+    ty,
+    mutable: false,
+    vis: Pub,
+    attrs: [],
+    doc: "",
+    span: @elab.Span::empty(),
+  }
+}
+
+///|
+fn mk_table_decl(
+  name : String,
+  table_name : String,
+  fields : Array[@elab.FieldView],
+  pk? : String,
+  pkg~ : String = "app",
+) -> @elab.DeclView {
+  let raw_args = match pk {
+    Some(p) => "\"\{table_name}\", pk=\"\{p}\""
+    None => "\"\{table_name}\""
+  }
+  let attr : @elab.AttrView = {
+    pkg: "sylquel",
+    name: "table",
+    is_macro: true,
+    args: @elab.Syntax::from_raw(raw_args, kind=AttrArgs),
+    span: @elab.Span::empty(),
+  }
+  Struct(
+    {
+      name,
+      pkg,
+      vis: PubAll,
+      type_params: [],
+      fields,
+      attrs: [attr],
+      doc: "",
+      span: @elab.Span::empty(),
+    },
+  )
+}
+
+///|
+fn mk_struct_decl(
+  name : String,
+  fields : Array[@elab.FieldView],
+  pkg~ : String = "app",
+) -> @elab.DeclView {
+  Struct(
+    {
+      name,
+      pkg,
+      vis: PubAll,
+      type_params: [],
+      fields,
+      attrs: [],
+      doc: "",
+      span: @elab.Span::empty(),
+    },
+  )
+}
+
+///|
+fn mk_part(
+  text : String,
+  site_id~ : Int32 = 1,
+  part_idx~ : Int32 = 0,
+) -> @elab.TextPart {
+  {
+    site_id,
+    part_idx,
+    text,
+    span: @elab.Span::new(VirtualPart(site_id~, part_idx~), 0, text.length()),
+  }
+}
+
+///|
+fn mk_parts(
+  texts : Array[String],
+  site_id~ : Int32 = 1,
+) -> Array[@elab.TextPart] {
+  let out : Array[@elab.TextPart] = []
+  for i, t in texts {
+    out.push(mk_part(t, site_id~, part_idx=i))
+  }
+  out
+}
+
+///|
+fn mk_const_query_decl(
+  name : String,
+  macro_name : String,
+  parts : Array[String],
+  splices~ : Array[String] = [],
+  pkg~ : String = "app",
+  pkg_alias? : String,
+) -> @elab.DeclView {
+  let meta : Array[(String, String)] = [
+    ("graft.macro_name", macro_name),
+    ("graft.splice_count", splices.length().to_string()),
+  ]
+  for i, s in splices {
+    meta.push(("graft.splice_\{i}", s))
+  }
+  if pkg_alias is Some(pa) {
+    meta.push(("graft.pkg_alias", pa))
+  }
+  let raw_body = if parts.is_empty() { "" } else { parts[0] }
+  Const(
+    {
+      name,
+      pkg,
+      vis: Pub,
+      ty: None,
+      attrs: [],
+      parts: mk_parts(parts, site_id=10),
+      raw_body,
+      meta,
+      doc: "",
+      span: @elab.Span::empty(),
+    },
+  )
+}
+
+///|
+fn mk_attr_site(
+  name : String,
+  target : @elab.DeclView,
+  raw_args~ : String = "",
+) -> @elab.DeclSite {
+  let sp = @elab.Span::new(
+    VirtualPart(site_id=1, part_idx=-1),
+    0,
+    raw_args.length(),
+  )
+  Attr(
+    macro_alias="sylquel",
+    name~,
+    target~,
+    args=@elab.Syntax::from_raw(raw_args, kind=AttrArgs, span=sp),
+    span=sp,
+  )
+}
+
+///|
+fn mk_select_decl_site(
+  body : String,
+  const_name~ : String,
+  is_pub~ : Bool = false,
+) -> @elab.DeclSite {
+  let sp = @elab.Span::new(VirtualPart(site_id=1, part_idx=0), 0, body.length())
+  ConstExpr(
+    macro_alias="sylquel",
+    name="select",
+    const_name~,
+    is_pub~,
+    delim="brace",
+    args=[],
+    raw_body=body,
+    span=sp,
+  )
+}
+
+///|
+fn mk_const_tag_site(
+  name : String,
+  const_name~ : String,
+  parts : Array[String],
+  splices~ : Array[String] = [],
+  is_pub~ : Bool = false,
+) -> @elab.DeclSite {
+  let tparts = mk_parts(parts)
+  let stx_splices = splices.map(fn(s) { @elab.Syntax::from_raw(s, kind=Expr) })
+  ConstTag(
+    macro_alias="sylquel",
+    name~,
+    const_name~,
+    is_pub~,
+    delim="#|",
+    parts=tparts,
+    splices=stx_splices,
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn mk_tag_term_site(
+  name : String,
+  parts : Array[String],
+  splices~ : Array[String] = [],
+) -> @elab.TermSite {
+  let tparts = mk_parts(parts)
+  let stx_splices = splices.map(fn(s) { @elab.Syntax::from_raw(s, kind=Expr) })
+  Tag(
+    macro_alias="sylquel",
+    name~,
+    delim="$|",
+    parts=tparts,
+    splices=stx_splices,
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn mk_ide_site(
+  query~ : @elab.IdeQuery,
+  site_kind~ : String,
+  name~ : String,
+  parts~ : Array[String] = [],
+  splices~ : Array[String] = [],
+  raw_body~ : String = "",
+  target_decl? : @elab.DeclView,
+  cursor_part_idx~ : Int32 = 0,
+  cursor_offset~ : Int32 = 0,
+  expected_ty? : @elab.Ty,
+) -> @elab.IdeSite {
+  let tparts = if !parts.is_empty() {
+    mk_parts(parts)
+  } else if !raw_body.is_empty() {
+    [mk_part(raw_body, site_id=1, part_idx=-1)]
+  } else {
+    []
+  }
+  let stx_splices = splices.map(fn(s) { @elab.Syntax::from_raw(s, kind=Expr) })
+  let sp = if !tparts.is_empty() { tparts[0].span } else { @elab.Span::empty() }
+  {
+    query,
+    site_kind,
+    macro_alias: "sylquel",
+    name,
+    delim: if site_kind == "tag" || site_kind == "const_tag" {
+      "$|"
+    } else {
+      ""
+    },
+    parts: tparts,
+    splices: stx_splices,
+    args: if site_kind == "attr" {
+      [@elab.Syntax::from_raw(raw_body, kind=AttrArgs, span=sp)]
+    } else {
+      []
+    },
+    raw_body,
+    target_decl,
+    cursor_part_idx,
+    cursor_offset,
+    expected_ty,
+    locals: [],
+    span: sp,
+  }
+}
+
+///|
+fn quote_has_spanned(q : @elab.Quote) -> Bool {
+  for node in q.nodes {
+    if node is Spanned(..) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn quote_has_pkg_ident(q : @elab.Quote, pkg : String, name : String) -> Bool {
+  for node in q.nodes {
+    match node {
+      Ident(id) =>
+        if id.pkg == Some(pkg) && id.name == name {
+          return true
+        }
+      Spanned(inner~, ..) =>
+        if quote_has_pkg_ident({ nodes: inner, }, pkg, name) {
+          return true
+        }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn quote_collect_expr_ids(q : @elab.Quote) -> Array[@elab.ExprId] {
+  let out : Array[@elab.ExprId] = []
+  for node in q.nodes {
+    match node {
+      SpliceExpr(id) => out.push(id)
+      Spanned(inner~, ..) =>
+        for id in quote_collect_expr_ids({ nodes: inner, }) {
+          out.push(id)
+        }
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+fn quote_item_count(q : @elab.Quote) -> Int32 {
+  let mut count : Int32 = 1
+  for node in q.nodes {
+    if node is ItemSep {
+      count += 1
+    }
+  }
+  count
+}
+
+///|
+fn person_sale_decls() -> Array[@elab.DeclView] {
+  [
+    mk_table_decl(
+      "Person",
+      "person",
+      [
+        mk_field("id", Prim(Int64)),
+        mk_field("name", Prim(String)),
+        mk_field("dept_id", Prim(Int64)),
+        mk_field("manager_id", Option(Prim(Int64))),
+      ],
+      pk="id",
+    ),
+    mk_table_decl(
+      "Sale",
+      "sale",
+      [
+        mk_field("id", Prim(Int64)),
+        mk_field("person", Prim(Int64)),
+        mk_field("amount", Prim(Int64)),
+      ],
+      pk="id",
+    ),
+    mk_table_decl(
+      "Dept",
+      "dept",
+      [mk_field("id", Prim(Int64)), mk_field("title", Prim(String))],
+      pk="id",
+    ),
+  ]
+}
+
+///|
+test "term_elab generates inline positional decoder, bidirectional elab_expr, and Ident::pkg" {
+  let user_decl = mk_table_decl(
+    "User",
+    "users",
+    [mk_field("id", Prim(Int64)), mk_field("name", Prim(String))],
+    pk="id",
+  )
+  let seen_expected : Array[@elab.Ty?] = []
+  let mut next_expr_idx : Int32 = 0
+  let ctx = @elab.TermCtx::mock(
+    pkg_name="app",
+    decls=[user_decl],
+    expected_ty=Named(
+      { pkg: SYLQUEL_PKG, name: "Query", },
+      [Named({ pkg: "app", name: "User", }, [])],
+    ),
+    elab_expr=fn(stx, exp) {
+      seen_expected.push(exp)
+      let idx = next_expr_idx
+      next_expr_idx += 1
+      {
+        id: { index: idx, slot_gen: 1, body_gen: 1, },
+        ty: exp.unwrap_or(Prim(String)),
+        span: stx.span,
+        is_postponed: false,
+      }
+    },
+  )
+  let out = elab_sqlite_term(
+    ctx,
+    mk_tag_term_site(
+      "sqlite",
+      ["SELECT name, id FROM users WHERE id >= ", " AND name ILIKE ", ""],
+      splices=["min_id", "pat"],
+    ),
+  )
+  guard out is Quoted(quote~, embedded_language~, ..) else {
+    fail("expected TermOut::Quoted")
+  }
+  assert_eq(embedded_language, Some("sql"))
+  // Bidirectional expected column types pushed into elab_expr!
+  assert_eq(
+    seen_expected,
+    [Some(@elab.Ty::Prim(Int64)), Some(@elab.Ty::Prim(String))],
+  )
+  // Pre-elaborated ExprIds spliced directly into Quote (zero string re-parsing!)
+  assert_eq(quote_collect_expr_ids(quote).length(), 2)
+  assert_true(quote_has_pkg_ident(quote, SYLQUEL_PKG, "Query"))
+  assert_true(quote_has_pkg_ident(quote, SYLQUEL_PKG, "ToSql"))
+  assert_true(quote_has_pkg_ident(quote, SYLQUEL_PKG, "FromCursor"))
+  let rendered = quote.render_debug()
+  assert_true(rendered.contains("LOWER(\\\"name\\\") LIKE LOWER(?2)"))
+  assert_true(rendered.contains("User::{"))
+  assert_true(rendered.contains("id: "))
+  assert_true(rendered.contains("from_cursor(cur, 1)"))
+  assert_true(rendered.contains("name: "))
+  assert_true(rendered.contains("from_cursor(cur, 0)"))
+}
+
+///|
+test "term_elab postpones cleanly when Query[R] row type is an unsolved meta" {
+  let ctx = @elab.TermCtx::mock(
+    pkg_name="app",
+    decls=person_sale_decls(),
+    expected_ty=Named({ pkg: SYLQUEL_PKG, name: "Query", }, [Meta(id=42)]),
+  )
+  let postponed = try {
+    ignore(
+      elab_sqlite_term(
+        ctx,
+        mk_tag_term_site("sqlite", ["SELECT id, name FROM person"]),
+      ),
+    )
+    None
+  } catch {
+    @elab.ElabFail::Postponed(cond, known_ty, _, _) => Some((cond, known_ty))
+    _ => fail("unexpected ElabFail variant")
+  }
+  guard postponed is Some((cond, known_ty)) else {
+    fail("expected Postponed")
+  }
+  assert_eq(cond, @elab.WakeCond::WaitAll([42]))
+  assert_eq(
+    known_ty,
+    Some(@elab.Ty::Named({ pkg: SYLQUEL_PKG, name: "Query", }, [Meta(id=42)])),
+  )
+}
+
+///|
+test "term_elab returns TermOut::Recovered on mid-typing broken SQL preserving LSP and splice holes" {
+  let diags : Array[@elab.Diag] = []
+  let hovers : Array[@elab.HoverTip] = []
+  let semtoks : Array[@elab.SemanticToken] = []
+  let symrefs : Array[@elab.SymbolRef] = []
+  let splice_expected : Array[@elab.Ty?] = []
+  let mut next_idx : Int32 = 10
+  let ctx = @elab.TermCtx::mock(
+    pkg_name="app",
+    decls=person_sale_decls(),
+    diags~,
+    hovers~,
+    semtoks~,
+    symrefs~,
+    elab_expr=fn(stx, exp) {
+      splice_expected.push(exp)
+      let idx = next_idx
+      next_idx += 1
+      {
+        id: { index: idx, slot_gen: 1, body_gen: 1, },
+        ty: exp.unwrap_or(Error),
+        span: stx.span,
+        is_postponed: false,
+      }
+    },
+  )
+  // Broken SQL mid-typing (`SELECT id, FROM person WHERE id = \{hole}`)
+  let out = elab_sql_term(
+    ctx,
+    mk_tag_term_site(
+      "sql",
+      ["SELECT id, FROM person WHERE id = ", ""],
+      splices=["_"],
+    ),
+  )
+  guard out is Recovered(keep_splices~, embedded_language~, ..) else {
+    fail("expected TermOut::Recovered on broken SQL")
+  }
+  assert_eq(embedded_language, Some("sql"))
+  assert_eq(diags.length(), 1)
+  assert_true(diags[0].message.contains("SQL parse error"))
+  assert_true(!semtoks.is_empty())
+  assert_true(hovers.any(fn(h) { h.markdown.contains("table person") }))
+  assert_true(symrefs.any(fn(r) { r.target_item == "Person" }))
+  // Splice hole preserved with inferred Int64 expected type!
+  assert_eq(keep_splices.length(), 1)
+  assert_eq(splice_expected, [Some(@elab.Ty::Prim(Int64))])
+}
+
+///|
+test "term_elab recovers on semantic errors and missing struct columns" {
+  let diags1 : Array[@elab.Diag] = []
+  let ctx1 = @elab.TermCtx::mock(pkg_name="app", diags=diags1)
+  let r1 = elab_pg_term(
+    ctx1,
+    mk_tag_term_site("pg", ["SELECT id FROM emp WHERE COUNT(*) > 1"]),
+  )
+  assert_true(r1 is Recovered(..))
+  assert_true(diags1.any(fn(d) { d.message.contains("semantic error") }))
+
+  let diags2 : Array[@elab.Diag] = []
+  let user_decl = mk_struct_decl(
+    "User",
+    [mk_field("id", Prim(Int64)), mk_field("name", Prim(String))],
+  )
+  let ctx2 = @elab.TermCtx::mock(
+    pkg_name="app",
+    decls=[user_decl],
+    expected_ty=Named(
+      { pkg: SYLQUEL_PKG, name: "Query", },
+      [Named({ pkg: "app", name: "User", }, [])],
+    ),
+    diags=diags2,
+  )
+  let r2 = elab_pg_term(
+    ctx2,
+    mk_tag_term_site("pg", ["SELECT id, bogus FROM users"]),
+  )
+  assert_true(r2 is Recovered(..))
+  assert_true(diags2.any(fn(d) { d.message.contains("bogus") }))
+}
+
+///|
+fn decl_items(out : @elab.DeclOut) -> @elab.Quote {
+  match out {
+    Items(items~, ..) => items
+    Replace(q) => q
+  }
+}
+
+///|
+fn decl_embedded_language(out : @elab.DeclOut) -> String? {
+  match out {
+    Items(embedded_language~, ..) => embedded_language
+    Replace(_) => None
+  }
+}
+
+///|
+fn decl_const_meta(out : @elab.DeclOut) -> Array[(String, String)] {
+  match out {
+    Items(const_meta~, ..) => const_meta
+    Replace(_) => []
+  }
+}
+
+///|
+test "decl_elab derives from_row and table metadata with Quote::spanned and Ident::pkg" {
+  let account_decl = mk_struct_decl(
+    "Account",
+    [mk_field("id", Prim(Int64)), mk_field("name", Prim(String))],
+  )
+  let semtoks : Array[@elab.SemanticToken] = []
+  let hovers : Array[@elab.HoverTip] = []
+  let symrefs : Array[@elab.SymbolRef] = []
+  let ctx = @elab.DeclCtx::mock(pkg_name="app", semtoks~, hovers~, symrefs~)
+  let out = elab_table_decl(
+    ctx,
+    mk_attr_site("table", account_decl, raw_args="\"accounts\", pk=\"id\""),
+  )
+  assert_eq(decl_embedded_language(out), Some("sql"))
+  assert_eq(quote_item_count(decl_items(out)), 4)
+  assert_true(quote_has_spanned(decl_items(out)))
+  assert_true(quote_has_pkg_ident(decl_items(out), EXEC_PKG, "FromRow"))
+  assert_true(quote_has_pkg_ident(decl_items(out), SYLQUEL_PKG, "TableMeta"))
+  assert_true(quote_has_pkg_ident(decl_items(out), SYLQUEL_PKG, "TypedCol"))
+  let rendered = decl_items(out).render_debug()
+  assert_true(rendered.contains("pub fn Account::table_meta()"))
+  assert_true(rendered.contains("pub struct AccountTable"))
+  assert_true(rendered.contains("pub fn Account::cols("))
+  assert_true(!semtoks.is_empty())
+  assert_true(!hovers.is_empty())
+  assert_true(
+    symrefs.any(
+      fn(r) { r.target_item == "Account" && r.target_member == "id" },
+    ),
+  )
+
+  let fr_ctx = @elab.DeclCtx::mock(pkg_name="app")
+  let fr = elab_from_row_decl(fr_ctx, mk_attr_site("from_row", account_decl))
+  assert_eq(quote_item_count(decl_items(fr)), 1)
+  assert_true(quote_has_pkg_ident(decl_items(fr), EXEC_PKG, "FromRow"))
+
+  let bad_pk = try {
+    ignore(
+      elab_table_decl(
+        @elab.DeclCtx::mock(pkg_name="app"),
+        mk_attr_site(
+          "table",
+          account_decl,
+          raw_args="\"accounts\", pk=\"missing\"",
+        ),
+      ),
+    )
+    ""
+  } catch {
+    @elab.ElabFail::Failed(d) => d.message
+    _ => ""
+  }
+  assert_true(bad_pk.contains("missing"))
+}
+
+///|
+test "decl_elab select! supports Details, Ranking, Overall subquery composition and Quote::spanned" {
+  let ranking_body =
+    #|from person as p
+    #|inner_join sale as s on s.person == p.id
+    #|select {
+    #|  customer: p.name,
+    #|  total: sum(s.amount),
+    #|  sales: count(),
+    #|}
+    #|where s.amount >= :minimum
+    #|group_by p.id, p.name
+    #|having count() > :threshold
+    #|order_by total desc
+    #|limit :max_rows
+  let decls = person_sale_decls()
+  let semtoks : Array[@elab.SemanticToken] = []
+  let hovers : Array[@elab.HoverTip] = []
+  let symrefs : Array[@elab.SymbolRef] = []
+  let ctx1 = @elab.DeclCtx::mock(
+    pkg_name="app",
+    decls~,
+    semtoks~,
+    hovers~,
+    symrefs~,
+  )
+  let ranking_out = elab_select_decl(
+    ctx1,
+    mk_select_decl_site(ranking_body, const_name="Ranking", is_pub=true),
+  )
+  assert_eq(decl_embedded_language(ranking_out), Some("sql"))
+  assert_true(decl_const_meta(ranking_out).contains(("sylquel.kind", "select")))
+  assert_true(quote_has_spanned(decl_items(ranking_out)))
+  assert_true(!semtoks.is_empty())
+  assert_true(hovers.any(fn(h) { h.markdown.contains("table person") }))
+  assert_true(symrefs.any(fn(r) { r.target_item == "Person" }))
+  let r_code = decl_items(ranking_out).render_debug()
+  assert_true(r_code.contains("pub(all) struct RankingRow"))
+  assert_true(r_code.contains("customer : String"))
+  assert_true(r_code.contains("total : Int64"))
+  assert_true(r_code.contains("sales : Int64"))
+  assert_true(r_code.contains("minimum~ : Int64"))
+  assert_true(r_code.contains("max_rows~ : Int64"))
+  assert_true(r_code.contains("pub fn Ranking::all("))
+  assert_true(r_code.contains("pub fn Ranking::one("))
+  assert_true(r_code.contains("pub fn Ranking::opt("))
+
+  // Compose Overall from Ranking
+  let decls2 = decls.copy()
+  decls2.push(mk_const_query_decl("Ranking", "select", [ranking_body]))
+  let overall_body =
+    #|from Ranking as ranked
+    #|select {
+    #|  average: avg(ranked.total),
+    #|  customers: count(),
+    #|}
+  let overall_out = elab_select_decl(
+    @elab.DeclCtx::mock(pkg_name="app", decls=decls2),
+    mk_select_decl_site(overall_body, const_name="Overall", is_pub=true),
+  )
+  let o_code = decl_items(overall_out).render_debug()
+  assert_true(o_code.contains("average : Double?"))
+  assert_true(o_code.contains("customers : Int64"))
+  assert_true(o_code.contains("minimum~ : Int64"))
+}
+
+///|
+test "decl_elab const DML supports INSERT RETURNING, UPDATE, and DELETE" {
+  let decls = person_sale_decls()
+  let ins_out = elab_sql_decl(
+    @elab.DeclCtx::mock(pkg_name="app", decls~),
+    mk_const_tag_site(
+      "sql",
+      const_name="InsertPersonRet",
+      [
+        "INSERT INTO person (id, name, dept_id, manager_id) VALUES (:id, :name, :dept_id, NULL) RETURNING id, name",
+      ],
+      is_pub=true,
+    ),
+  )
+  let ins_code = decl_items(ins_out).render_debug()
+  assert_true(ins_code.contains("pub(all) struct InsertPersonRetRow"))
+  assert_true(ins_code.contains("id~ : Int64"))
+  assert_true(ins_code.contains("name~ : String"))
+  assert_true(ins_code.contains("InsertPersonRet::one("))
+
+  let del_out = elab_sql_decl(
+    @elab.DeclCtx::mock(pkg_name="app", decls~),
+    mk_const_tag_site(
+      "sql",
+      const_name="DeletePersonById",
+      ["DELETE FROM person WHERE id = :id"],
+      is_pub=true,
+    ),
+  )
+  let del_code = decl_items(del_out).render_debug()
+  assert_true(del_code.contains("DeletePersonById::exec("))
+  assert_true(del_code.contains("id~ : Int64"))
+}
+
+///|
+test "decl_elab rejects cyclic const queries and preserves partial LSP on errors" {
+  let decls = person_sale_decls()
+  decls.push(
+    mk_const_query_decl(
+      "A",
+      "sql",
+      ["SELECT * FROM (", ") AS b"],
+      splices=["B"],
+    ),
+  )
+  decls.push(
+    mk_const_query_decl(
+      "B",
+      "sql",
+      ["SELECT * FROM (", ") AS a"],
+      splices=["A"],
+    ),
+  )
+  let err_msg = try {
+    ignore(
+      elab_sql_decl(
+        @elab.DeclCtx::mock(pkg_name="app", decls~),
+        mk_const_tag_site(
+          "sql",
+          const_name="A",
+          ["SELECT * FROM (", ") AS b"],
+          splices=["B"],
+        ),
+      ),
+    )
+    ""
+  } catch {
+    @elab.ElabFail::Failed(d) => d.message
+    _ => ""
+  }
+  assert_true(err_msg.contains("cyclic"))
+
+  // Broken select! preserves partial semantic tokens and hovers on error
+  let semtoks : Array[@elab.SemanticToken] = []
+  let hovers : Array[@elab.HoverTip] = []
+  let bad_ctx = @elab.DeclCtx::mock(
+    pkg_name="app",
+    decls=person_sale_decls(),
+    semtoks~,
+    hovers~,
+  )
+  let bad_err = try {
+    ignore(
+      elab_select_decl(
+        bad_ctx,
+        mk_select_decl_site(
+          "from person as p\nselect { x: p.nonexistent }",
+          const_name="BadQ",
+        ),
+      ),
+    )
+    ""
+  } catch {
+    @elab.ElabFail::Failed(d) => d.message
+    _ => ""
+  }
+  assert_true(bad_err.contains("nonexistent"))
+  assert_true(!semtoks.is_empty())
+  assert_true(hovers.any(fn(h) { h.markdown.contains("table person") }))
+}
+
+///|
+test "ide_elab serves completions, hovers, symbol refs, splices, and semantic tokens across all 7 handlers" {
+  let decls = person_sale_decls()
+  decls.push(
+    mk_const_query_decl(
+      "Ranking",
+      "select",
+      ["from person as p\nselect { customer: p.name }"],
+    ),
+  )
+  let ctx = @elab.IdeCtx::mock(pkg_name="app", decls~)
+
+  // Dot completion in select!
+  let body = "from person as p\nleft_join sale as s on s.person == p.id\nselect { x: s. }"
+  let dot_offset = body.length() - 2
+  let comp_out = ide_select(
+    ctx,
+    mk_ide_site(
+      query=Complete(trigger_char="."),
+      site_kind="const_expr",
+      name="select",
+      raw_body=body,
+      cursor_offset=dot_offset,
+    ),
+  )
+  assert_eq(comp_out.embedded_language, Some("sql"))
+  assert_true(
+    comp_out.completions.any(
+      fn(c) { c.label == "amount" && c.detail == "Int64?" },
+    ),
+  )
+
+  // Hover on table in pg$|
+  let sql_str = "SELECT p.name FROM person AS p WHERE p.id = "
+  let hover_out = ide_pg(
+    ctx,
+    mk_ide_site(
+      query=Hover,
+      site_kind="tag",
+      name="pg",
+      parts=[sql_str, ""],
+      splices=["uid"],
+      cursor_part_idx=0,
+      cursor_offset=20,
+    ),
+  )
+  assert_true(
+    hover_out.hovers.any(fn(h) { h.markdown.contains("table person") }),
+  )
+  // Splice expected type is real @elab.Ty!
+  assert_eq(hover_out.splice_expected_tys, [(0, @elab.Ty::Prim(Int64))])
+
+  // Definition symbol refs in sqlite$|
+  let def_out = ide_sqlite(
+    ctx,
+    mk_ide_site(
+      query=Definition,
+      site_kind="tag",
+      name="sqlite",
+      parts=["SELECT p.name FROM person AS p"],
+    ),
+  )
+  assert_true(
+    def_out.symbol_refs.any(
+      fn(r) { r.target_item == "Person" && r.target_member == "name" },
+    ),
+  )
+
+  // Semantic tokens in mysql$|
+  let tok_out = ide_mysql(
+    ctx,
+    mk_ide_site(
+      query=SemanticTokens,
+      site_kind="tag",
+      name="mysql",
+      parts=["SELECT id FROM person"],
+    ),
+  )
+  assert_true(tok_out.semantic_tokens.any(fn(t) { t.token_type == "keyword" }))
+
+  // SpliceComplete for subquery in sql$|
+  let sp_comp = ide_sql(
+    ctx,
+    mk_ide_site(
+      query=SpliceComplete(splice_idx=0, trigger_char=""),
+      site_kind="const_tag",
+      name="sql",
+      parts=["SELECT * FROM (", ") AS r"],
+      splices=["Ran"],
+    ),
+  )
+  assert_true(sp_comp.completions.any(fn(c) { c.label == "Ranking" }))
+
+  // Attribute IDE for #@sylquel.table and #@sylquel.from_row
+  let tbl_ide = ide_table(
+    ctx,
+    mk_ide_site(
+      query=Complete(trigger_char="\""),
+      site_kind="attr",
+      name="table",
+      raw_body="\"person\", pk=\"",
+      target_decl=decls[0],
+      cursor_offset=14,
+    ),
+  )
+  assert_eq(tbl_ide.embedded_language, Some("sql"))
+  assert_true(tbl_ide.completions.any(fn(c) { c.label == "id" }))
+
+  let fr_ide = ide_from_row(
+    ctx,
+    mk_ide_site(
+      query=Hover,
+      site_kind="attr",
+      name="from_row",
+      target_decl=decls[0],
+    ),
+  )
+  assert_eq(fr_ide.embedded_language, Some("sql"))
+}

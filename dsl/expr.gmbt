@@ -1,0 +1,404 @@
+///|
+/// Strongly typed SQL expression carrying value type `T` and semantic kind `K`.
+struct Expr[T, K] {
+  ast : @ast.SqlExpr
+  kind : K
+  _ty : T?
+}
+
+///|
+/// Extracts the underlying `@ast.SqlExpr`.
+pub fn[T, K] Expr::to_ast(self : Expr[T, K]) -> @ast.SqlExpr {
+  self.ast
+}
+
+///|
+/// Internal constructor lifting a validated `@ast.SqlExpr` and semantic kind into `Expr[T, K]`.
+#doc(hidden)
+pub fn[T, K] Expr::from_ast(ast : @ast.SqlExpr, kind : K) -> Expr[T, K] {
+  { ast, kind, _ty: None, }
+}
+
+///|
+/// Returns the phantom semantic kind value carried by this expression.
+pub fn[T, K] Expr::kind(self : Expr[T, K]) -> K {
+  self.kind
+}
+
+///|
+/// Converts an expression into a `SelectItem` with an optional alias.
+pub fn[T, K] Expr::as_(self : Expr[T, K], alias_ : String) -> @ast.SelectItem {
+  @ast.SelectItem::new(self.ast, alias_~)
+}
+
+///|
+/// Converts an expression into an unaliased `SelectItem`.
+pub fn[T, K] Expr::to_item(self : Expr[T, K]) -> @ast.SelectItem {
+  @ast.SelectItem::new(self.ast)
+}
+
+///|
+/// Ascending `ORDER BY` item.
+pub fn[T, K] Expr::asc(self : Expr[T, K]) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.ast, dir=Asc)
+}
+
+///|
+/// Descending `ORDER BY` item.
+pub fn[T, K] Expr::desc(self : Expr[T, K]) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.ast, dir=Desc)
+}
+
+///|
+/// Typed parameter scalar expression.
+pub fn[T : @exec.ToSql] lit(v : T) -> Expr[T, Scalar] {
+  Expr::from_ast(.Param(v.to_sql()), Scalar::{ })
+}
+
+///|
+/// Strongly typed column handle bound to table metadata or a projected expression.
+pub struct TypedCol[T] {
+  table : String?
+  name : String
+  priv expr_ast : @ast.SqlExpr?
+  priv order_ast : @ast.SqlExpr?
+  priv _ty : T?
+}
+
+///|
+/// Constructs a `TypedCol`.
+pub fn[T] TypedCol::new(name : String, table? : String) -> TypedCol[T] {
+  { table, name, expr_ast: None, order_ast: None, _ty: None, }
+}
+
+///|
+/// Internal constructor building a `TypedCol` backed by an arbitrary `@ast.SqlExpr`
+/// (e.g. a computed or aliased projection from `RowQuery`).
+#doc(hidden)
+pub fn[T] TypedCol::from_ast(
+  name : String,
+  ast : @ast.SqlExpr,
+  table? : String,
+  order_ast? : @ast.SqlExpr,
+) -> TypedCol[T] {
+  { table, name, expr_ast: Some(ast), order_ast, _ty: None, }
+}
+
+///|
+/// Converts this column handle into a typed `Expr[T, Col]`.
+pub fn[T] TypedCol::expr(self : TypedCol[T]) -> Expr[T, Col] {
+  Expr::from_ast(self.to_ast(), Col::{ })
+}
+
+///|
+pub fn[T] TypedCol::to_ast(self : TypedCol[T]) -> @ast.SqlExpr {
+  match self.expr_ast {
+    Some(ast) => ast
+    None => .Column(table=self.table, name=self.name)
+  }
+}
+
+///|
+fn[T] TypedCol::order_expr(self : TypedCol[T]) -> @ast.SqlExpr {
+  match self.order_ast {
+    Some(ast) => ast
+    None => self.to_ast()
+  }
+}
+
+///|
+pub fn[T] TypedCol::as_(
+  self : TypedCol[T],
+  alias_ : String,
+) -> @ast.SelectItem {
+  @ast.SelectItem::new(self.to_ast(), alias_~)
+}
+
+///|
+pub fn[T] TypedCol::to_item(self : TypedCol[T]) -> @ast.SelectItem {
+  @ast.SelectItem::new(self.to_ast())
+}
+
+///|
+pub fn[T] TypedCol::asc(self : TypedCol[T]) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.order_expr(), dir=Asc)
+}
+
+///|
+pub fn[T] TypedCol::desc(self : TypedCol[T]) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.order_expr(), dir=Desc)
+}
+
+///|
+pub fn[T : @exec.ToSql] TypedCol::in_vals(
+  self : TypedCol[T],
+  vals : Array[T],
+  negated~ : Bool = false,
+) -> Expr[Bool, Col] {
+  self.expr().in_vals(vals, negated~)
+}
+
+///|
+pub fn[T : @exec.ToSql] TypedCol::between(
+  self : TypedCol[T],
+  low : T,
+  high : T,
+  negated~ : Bool = false,
+) -> Expr[Bool, Col] {
+  self.expr().between(low, high, negated~)
+}
+
+///|
+pub fn[T] TypedCol::is_null(self : TypedCol[T]) -> Expr[Bool, Col] {
+  self.expr().is_null()
+}
+
+///|
+pub fn[T] TypedCol::is_not_null(self : TypedCol[T]) -> Expr[Bool, Col] {
+  self.expr().is_not_null()
+}
+
+///|
+pub fn TypedCol::like(
+  self : TypedCol[String],
+  pattern : String,
+  negated~ : Bool = false,
+) -> Expr[Bool, Col] {
+  self.expr().like(pattern, negated~)
+}
+
+///|
+pub fn TypedCol::ilike(
+  self : TypedCol[String],
+  pattern : String,
+  negated~ : Bool = false,
+) -> Expr[Bool, Col] {
+  self.expr().ilike(pattern, negated~)
+}
+
+///|
+/// SQL `COALESCE(self, fallback)` lifting a nullable column `TypedCol[T?]`
+/// to non-null `Expr[T, Combined[Col, K]]`.
+pub fn[T, K] TypedCol::coalesce(
+  self : TypedCol[T?],
+  fallback : Expr[T, K],
+) -> Expr[T, Combined[Col, K]] {
+  self.expr().coalesce(fallback)
+}
+
+///|
+/// SQL `COALESCE(self, fallback_val)` lifting a nullable column `TypedCol[T?]`
+/// to non-null `Expr[T, Col]`.
+pub fn[T : @exec.ToSql] TypedCol::coalesce_val(
+  self : TypedCol[T?],
+  fallback : T,
+) -> Expr[T, Col] {
+  Expr::from_ast(
+    .Func(
+      name="COALESCE",
+      args=[self.to_ast(), Param(fallback.to_sql())],
+      distinct=false,
+    ),
+    Col::{ },
+  )
+}
+
+///|
+/// `COUNT(col)` producing an `Agg` expression directly on a `TypedCol`.
+pub fn[T] TypedCol::count(self : TypedCol[T]) -> Expr[Int64, Agg] {
+  count(self.expr())
+}
+
+///|
+/// `COUNT(DISTINCT col)` producing an `Agg` expression directly on a `TypedCol`.
+pub fn[T] TypedCol::count_distinct(self : TypedCol[T]) -> Expr[Int64, Agg] {
+  count_distinct(self.expr())
+}
+
+///|
+const SqlCmpOps = @gen.sql_cmp_ops! {
+  eq:Eq:col,
+  ne:Ne:col,
+  lt:Lt:-,
+  le:Le:-,
+  gt:Gt:-,
+  ge:Ge:-,
+}
+
+///|
+const SqlArithOps = @gen.sql_arith_ops! {
+  add:Add,
+  sub:Sub,
+  mul:Mul,
+  div:Div,
+}
+
+///|
+const SqlAggOps = @gen.sql_agg_ops! {
+  sum:SUM:T,
+  avg:AVG:Double,
+  min:MIN:T,
+  max:MAX:T,
+}
+
+///|
+pub fn[K1, K2] Expr::and_(
+  self : Expr[Bool, K1],
+  other : Expr[Bool, K2],
+) -> Expr[Bool, Combined[K1, K2]] {
+  Expr::from_ast(
+    .Binary(self.ast, And, other.ast),
+    { left: self.kind, right: other.kind, },
+  )
+}
+
+///|
+pub fn[K1, K2] Expr::or_(
+  self : Expr[Bool, K1],
+  other : Expr[Bool, K2],
+) -> Expr[Bool, Combined[K1, K2]] {
+  Expr::from_ast(
+    .Binary(self.ast, Or, other.ast),
+    { left: self.kind, right: other.kind, },
+  )
+}
+
+///|
+pub fn[K] Expr::not_(self : Expr[Bool, K]) -> Expr[Bool, K] {
+  Expr::from_ast(.Unary(Not, self.ast), self.kind)
+}
+
+///|
+pub fn[T, K] Expr::is_null(self : Expr[T, K]) -> Expr[Bool, K] {
+  Expr::from_ast(.IsNull(self.ast, negated=false), self.kind)
+}
+
+///|
+pub fn[T, K] Expr::is_not_null(self : Expr[T, K]) -> Expr[Bool, K] {
+  Expr::from_ast(.IsNull(self.ast, negated=true), self.kind)
+}
+
+///|
+/// Equality comparison between a non-null expression and a nullable expression,
+/// preserving both semantic kinds via `Combined[K1, K2]`.
+pub fn[T, K1, K2] Expr::eq_nullable(
+  self : Expr[T, K1],
+  other : Expr[T?, K2],
+) -> Expr[Bool, Combined[K1, K2]] {
+  Expr::from_ast(
+    .Binary(self.ast, Eq, other.ast),
+    { left: self.kind, right: other.kind, },
+  )
+}
+
+///|
+/// Inequality comparison between a non-null expression and a nullable expression,
+/// preserving both semantic kinds via `Combined[K1, K2]`.
+pub fn[T, K1, K2] Expr::ne_nullable(
+  self : Expr[T, K1],
+  other : Expr[T?, K2],
+) -> Expr[Bool, Combined[K1, K2]] {
+  Expr::from_ast(
+    .Binary(self.ast, Ne, other.ast),
+    { left: self.kind, right: other.kind, },
+  )
+}
+
+///|
+/// SQL `COALESCE(self, fallback)` lifting a nullable expression `Expr[T?, K1]`
+/// to non-null `Expr[T, Combined[K1, K2]]`.
+pub fn[T, K1, K2] Expr::coalesce(
+  self : Expr[T?, K1],
+  fallback : Expr[T, K2],
+) -> Expr[T, Combined[K1, K2]] {
+  Expr::from_ast(
+    .Func(name="COALESCE", args=[self.ast, fallback.ast], distinct=false),
+    { left: self.kind, right: fallback.kind, },
+  )
+}
+
+///|
+/// SQL `BETWEEN low AND high` (or `NOT BETWEEN`) preserving semantic kind `K`.
+pub fn[T : @exec.ToSql, K] Expr::between(
+  self : Expr[T, K],
+  low : T,
+  high : T,
+  negated~ : Bool = false,
+) -> Expr[Bool, K] {
+  Expr::from_ast(
+    .Between(self.ast, Param(low.to_sql()), Param(high.to_sql()), negated~),
+    self.kind,
+  )
+}
+
+///|
+/// SQL `IN (...)` (or `NOT IN (...)`) preserving semantic kind `K`.
+pub fn[T : @exec.ToSql, K] Expr::in_vals(
+  self : Expr[T, K],
+  vals : Array[T],
+  negated~ : Bool = false,
+) -> Expr[Bool, K] {
+  let params = vals.map(v => @ast.SqlExpr::Param(v.to_sql()))
+  Expr::from_ast(.InList(self.ast, params, negated~), self.kind)
+}
+
+///|
+/// Case-sensitive SQL `LIKE` (or `NOT LIKE`) preserving semantic kind `K`.
+pub fn[K] Expr::like(
+  self : Expr[String, K],
+  pattern : String,
+  negated~ : Bool = false,
+) -> Expr[Bool, K] {
+  Expr::from_ast(
+    .Like(self.ast, Param(Text(pattern)), negated~, case_insensitive=false),
+    self.kind,
+  )
+}
+
+///|
+/// Case-insensitive SQL `ILIKE` (or `LOWER(...) LIKE LOWER(...)`) preserving semantic kind `K`.
+pub fn[K] Expr::ilike(
+  self : Expr[String, K],
+  pattern : String,
+  negated~ : Bool = false,
+) -> Expr[Bool, K] {
+  Expr::from_ast(
+    .Like(self.ast, Param(Text(pattern)), negated~, case_insensitive=true),
+    self.kind,
+  )
+}
+
+///|
+/// `COUNT(DISTINCT expr)` — requires `K : Filterable`, rejecting nested aggregates at compile time.
+pub fn[T, K : Filterable] count_distinct(
+  expr : Expr[T, K],
+) -> Expr[Int64, Agg] {
+  ignore(expr.kind.is_filterable())
+  Expr::from_ast(.Func(name="COUNT", args=[expr.ast], distinct=true), Agg::{ })
+}
+
+///|
+/// `COUNT(*)` — produces an `Agg` expression (rejected in `WHERE` and nested aggregates).
+pub fn count_all() -> Expr[Int64, Agg] {
+  Expr::from_ast(
+    .Func(name="COUNT", args=[Star(table=None)], distinct=false),
+    Agg::{ },
+  )
+}
+
+///|
+/// `COUNT(expr)` — requires `K : Filterable`, rejecting nested aggregates at compile time.
+pub fn[T, K : Filterable] count(expr : Expr[T, K]) -> Expr[Int64, Agg] {
+  ignore(expr.kind.is_filterable())
+  Expr::from_ast(.Func(name="COUNT", args=[expr.ast], distinct=false), Agg::{ })
+}
+
+///|
+/// Window expression (`func OVER (PARTITION BY ... ORDER BY ...)`).
+pub fn[T] over(
+  func : Expr[T, Agg],
+  partition_by~ : Array[@ast.SqlExpr] = [],
+  order_by~ : Array[@ast.OrderItem] = [],
+) -> Expr[T, Win] {
+  Expr::from_ast(.Window(func=func.ast, partition_by~, order_by~), Win::{ })
+}

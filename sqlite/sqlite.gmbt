@@ -1,0 +1,474 @@
+///|
+const SQLITE_OK : Int32 = 0
+
+///|
+const SQLITE_ROW : Int32 = 100
+
+///|
+const SQLITE_DONE : Int32 = 101
+
+///|
+const SQLITE_INTEGER : Int32 = 1
+
+///|
+const SQLITE_FLOAT : Int32 = 2
+
+///|
+const SQLITE_TEXT : Int32 = 3
+
+///|
+const SQLITE_BLOB : Int32 = 4
+
+///|
+const SQLITE_NULL : Int32 = 5
+
+///|
+const sqlite_open_cstr = @ffi.wrap! {
+  target = "sqlite_open_raw";
+  cstr = "path";
+  (path : String, out : Ref[RawDb]) -> Int32
+}
+
+///|
+const sqlite_exec_cstr = @ffi.wrap! {
+  target = "sqlite_exec_raw";
+  cstr = "sql";
+  (db : RawDb, sql : String) -> Int32
+}
+
+///|
+const sqlite_prepare_cstr = @ffi.wrap! {
+  target = "sqlite_prepare_raw";
+  cstr = "sql";
+  (db : RawDb, sql : String, out : Ref[RawStmt]) -> Int32
+}
+
+///|
+fn ffi_error_message(err : @ffi.FfiError) -> String {
+  match err {
+    @ffi.InteriorNul(pos) => "interior NUL byte at offset \{pos}"
+    @ffi.InvalidUtf8 => "invalid UTF-8 string"
+    @ffi.ClosedHandle(msg) => "closed handle: \{msg}"
+    @ffi.OsError(code) => "os error (\{code})"
+    @ffi.NullPointer(msg) => "null pointer: \{msg}"
+    @ffi.OutOfBounds(offset~, len~, cap~) =>
+      "out of bounds (offset=\{offset}, len=\{len}, cap=\{cap})"
+    @ffi.TypeMismatch(msg) => "type mismatch: \{msg}"
+    @ffi.InvalidData(msg) => "invalid data: \{msg}"
+  }
+}
+
+///|
+/// Native SQLite database connection implementing `@exec.Executor` and zero-allocation streaming cursors.
+#@ffi.handle(close="sqlite_close_raw", field="handle", pub=true)
+struct SqliteDb {
+  handle : RawDb
+  mut closed : Bool
+}
+
+///|
+/// Opens (or creates) a SQLite database at `path` (supports `":memory:"`).
+pub fn SqliteDb::open(path : String) -> SqliteDb raise @exec.ExecError {
+  let out : Ref[RawDb] = { val: sqlite_db_empty(), }
+  let rc = sqlite_open_cstr(path, out) catch {
+    e =>
+      raise Backend(
+        message="sqlite open failed: invalid path (\{ffi_error_message(e)})",
+      )
+  }
+  if rc != SQLITE_OK {
+    let msg = @utf8.decode_lossy(sqlite_errmsg_raw(out.val))
+    sqlite_close_raw(out.val)
+    raise Backend(message="sqlite open failed (\{rc}): \{msg}")
+  }
+  { handle: out.val, closed: false, }
+}
+
+///|
+/// Opens a fresh in-memory SQLite database.
+pub fn SqliteDb::open_memory() -> SqliteDb raise @exec.ExecError {
+  SqliteDb::open(":memory:")
+}
+
+///|
+/// Executes raw DDL/DML SQL text without parameters.
+pub fn SqliteDb::exec_raw(
+  self : SqliteDb,
+  sql : String,
+) -> Unit raise @exec.ExecError {
+  if self.is_closed() {
+    raise Backend(message="sqlite exec failed: database handle is closed")
+  }
+  let rc = sqlite_exec_cstr(self.handle, sql) catch {
+    e =>
+      raise Backend(
+        message="sqlite exec failed: invalid sql (\{ffi_error_message(e)})",
+      )
+  }
+  if rc != SQLITE_OK {
+    let msg = @utf8.decode_lossy(sqlite_errmsg_raw(self.handle))
+    raise Backend(message="sqlite exec failed (\{rc}): \{msg}")
+  }
+}
+
+///|
+fn SqliteDb::prepare_and_bind(
+  self : SqliteDb,
+  rendered : @ast.RenderedSql,
+) -> RawStmt raise @exec.ExecError {
+  if self.is_closed() {
+    raise Backend(message="sqlite prepare failed: database handle is closed")
+  }
+  let out : Ref[RawStmt] = { val: sqlite_stmt_empty(), }
+  let rc = sqlite_prepare_cstr(self.handle, rendered.sql, out) catch {
+    e =>
+      raise Backend(
+        message="sqlite prepare failed: invalid sql (\{ffi_error_message(e)})",
+      )
+  }
+  if rc != SQLITE_OK {
+    let msg = @utf8.decode_lossy(sqlite_errmsg_raw(self.handle))
+    raise Backend(
+      message="sqlite prepare failed (\{rc}): \{msg} | sql=\{rendered.sql}",
+    )
+  }
+  let stmt = out.val
+  for i, p in rendered.params {
+    let slot : Int32 = i + 1
+    let brc : Int32 = match p {
+      Null => sqlite_bind_null_raw(stmt, slot)
+      Bool(b) => sqlite_bind_int64_raw(stmt, slot, if b { 1L } else { 0L })
+      Int32(v) => sqlite_bind_int64_raw(stmt, slot, v.to_int64())
+      Int64(v) => sqlite_bind_int64_raw(stmt, slot, v)
+      UInt64(v) => sqlite_bind_int64_raw(stmt, slot, v.reinterpret_as_int64())
+      Float64(v) => sqlite_bind_double_raw(stmt, slot, v)
+      Text(s) => sqlite_bind_text_raw(stmt, slot, @utf8.encode(s))
+      Bytes(b) => sqlite_bind_blob_raw(stmt, slot, b)
+    }
+    if brc != SQLITE_OK {
+      let msg = @utf8.decode_lossy(sqlite_errmsg_raw(self.handle))
+      sqlite_finalize_raw(stmt)
+      raise Backend(
+        message="sqlite bind failed (\{brc}) at param \{slot}: \{msg}",
+      )
+    }
+  }
+  stmt
+}
+
+///|
+/// Zero-allocation positional row cursor backed directly by `sqlite3_stmt*`.
+struct SqliteCursor {
+  stmt : RawStmt
+}
+
+///|
+fn SqliteCursor::col_name_str(self : SqliteCursor, index : Int32) -> String {
+  @utf8.decode_lossy(sqlite_col_name_raw(self.stmt, index))
+}
+
+///|
+fn SqliteCursor::check_index(
+  self : SqliteCursor,
+  index : Int32,
+) -> Unit raise @exec.DecodeError {
+  let count = sqlite_col_count_raw(self.stmt)
+  if index < 0 || index >= count {
+    raise ColumnOutOfBounds(index~, length=count)
+  }
+}
+
+///|
+pub impl @exec.RowCursor for SqliteCursor with fn col_count(self) {
+  sqlite_col_count_raw(self.stmt)
+}
+
+///|
+pub impl @exec.RowCursor for SqliteCursor with fn col_name(self, index) {
+  self.col_name_str(index)
+}
+
+///|
+pub impl @exec.RowCursor for SqliteCursor with fn is_null(self, index) {
+  sqlite_col_type_raw(self.stmt, index) == SQLITE_NULL
+}
+
+///|
+pub impl @exec.RowCursor for SqliteCursor with fn get_bool(
+  self,
+  index,
+) -> Bool raise @exec.DecodeError {
+  self.check_index(index)
+  let ty = sqlite_col_type_raw(self.stmt, index)
+  if ty == SQLITE_NULL {
+    raise UnexpectedNull(column=self.col_name_str(index), expected="Bool")
+  }
+  if ty != SQLITE_INTEGER {
+    raise TypeMismatch(
+      column=self.col_name_str(index),
+      expected="Bool",
+      actual="sqlite_type_\{ty}",
+    )
+  }
+  sqlite_col_int64_raw(self.stmt, index) != 0L
+}
+
+///|
+pub impl @exec.RowCursor for SqliteCursor with fn get_int(
+  self,
+  index,
+) -> Int32 raise @exec.DecodeError {
+  self.check_index(index)
+  let ty = sqlite_col_type_raw(self.stmt, index)
+  if ty == SQLITE_NULL {
+    raise UnexpectedNull(column=self.col_name_str(index), expected="Int32")
+  }
+  if ty != SQLITE_INTEGER {
+    raise TypeMismatch(
+      column=self.col_name_str(index),
+      expected="Int32",
+      actual="sqlite_type_\{ty}",
+    )
+  }
+  sqlite_col_int64_raw(self.stmt, index).to_int()
+}
+
+///|
+pub impl @exec.RowCursor for SqliteCursor with fn get_int64(
+  self,
+  index,
+) -> Int64 raise @exec.DecodeError {
+  self.check_index(index)
+  let ty = sqlite_col_type_raw(self.stmt, index)
+  if ty == SQLITE_NULL {
+    raise UnexpectedNull(column=self.col_name_str(index), expected="Int64")
+  }
+  if ty != SQLITE_INTEGER {
+    raise TypeMismatch(
+      column=self.col_name_str(index),
+      expected="Int64",
+      actual="sqlite_type_\{ty}",
+    )
+  }
+  sqlite_col_int64_raw(self.stmt, index)
+}
+
+///|
+pub impl @exec.RowCursor for SqliteCursor with fn get_uint64(
+  self,
+  index,
+) -> UInt64 raise @exec.DecodeError {
+  self.check_index(index)
+  let ty = sqlite_col_type_raw(self.stmt, index)
+  if ty == SQLITE_NULL {
+    raise UnexpectedNull(column=self.col_name_str(index), expected="UInt64")
+  }
+  if ty != SQLITE_INTEGER {
+    raise TypeMismatch(
+      column=self.col_name_str(index),
+      expected="UInt64",
+      actual="sqlite_type_\{ty}",
+    )
+  }
+  sqlite_col_int64_raw(self.stmt, index).reinterpret_as_uint64()
+}
+
+///|
+pub impl @exec.RowCursor for SqliteCursor with fn get_double(
+  self,
+  index,
+) -> Double raise @exec.DecodeError {
+  self.check_index(index)
+  let ty = sqlite_col_type_raw(self.stmt, index)
+  if ty == SQLITE_NULL {
+    raise UnexpectedNull(column=self.col_name_str(index), expected="Double")
+  }
+  if ty != SQLITE_FLOAT && ty != SQLITE_INTEGER {
+    raise TypeMismatch(
+      column=self.col_name_str(index),
+      expected="Double",
+      actual="sqlite_type_\{ty}",
+    )
+  }
+  sqlite_col_double_raw(self.stmt, index)
+}
+
+///|
+pub impl @exec.RowCursor for SqliteCursor with fn get_string(
+  self,
+  index,
+) -> String raise @exec.DecodeError {
+  self.check_index(index)
+  let ty = sqlite_col_type_raw(self.stmt, index)
+  if ty == SQLITE_NULL {
+    raise UnexpectedNull(column=self.col_name_str(index), expected="String")
+  }
+  if ty != SQLITE_TEXT {
+    raise TypeMismatch(
+      column=self.col_name_str(index),
+      expected="String",
+      actual="sqlite_type_\{ty}",
+    )
+  }
+  @utf8.decode_lossy(sqlite_col_text_raw(self.stmt, index))
+}
+
+///|
+pub impl @exec.RowCursor for SqliteCursor with fn get_bytes(
+  self,
+  index,
+) -> Bytes raise @exec.DecodeError {
+  self.check_index(index)
+  let ty = sqlite_col_type_raw(self.stmt, index)
+  if ty == SQLITE_NULL {
+    raise UnexpectedNull(column=self.col_name_str(index), expected="Bytes")
+  }
+  if ty != SQLITE_BLOB && ty != SQLITE_TEXT {
+    raise TypeMismatch(
+      column=self.col_name_str(index),
+      expected="Bytes",
+      actual="sqlite_type_\{ty}",
+    )
+  }
+  sqlite_col_blob_raw(self.stmt, index)
+}
+
+///|
+pub impl @exec.RowCursor for SqliteCursor with fn get_value(self, index) {
+  self.check_index(index)
+  match sqlite_col_type_raw(self.stmt, index) {
+    SQLITE_NULL => @ast.Null
+    SQLITE_INTEGER => @ast.Int64(sqlite_col_int64_raw(self.stmt, index))
+    SQLITE_FLOAT => @ast.Float64(sqlite_col_double_raw(self.stmt, index))
+    SQLITE_TEXT =>
+      @ast.Text(@utf8.decode_lossy(sqlite_col_text_raw(self.stmt, index)))
+    SQLITE_BLOB => @ast.Bytes(sqlite_col_blob_raw(self.stmt, index))
+    _ => @ast.Null
+  }
+}
+
+///|
+pub extend SqliteCursor with @exec.RowCursor::{
+  col_count,
+  col_name,
+  is_null,
+  get_bool,
+  get_int,
+  get_int64,
+  get_uint64,
+  get_double,
+  get_string,
+  get_bytes,
+  get_value,
+}
+
+///|
+/// Streams query rows directly through a typed `SqliteCursor` callback (no `Row`/`Array[SqlValue]` boxing).
+pub fn[R] SqliteDb::query_cursor_sql(
+  self : SqliteDb,
+  sql : String,
+  params : Array[@ast.SqlValue],
+  decode : (SqliteCursor) -> R raise @exec.DecodeError,
+) -> Array[R] raise @exec.ExecError {
+  let stmt = self.prepare_and_bind({ sql, params, })
+  defer sqlite_finalize_raw(stmt)
+  let cur : SqliteCursor = { stmt, }
+  let out : Array[R] = []
+  while true {
+    let rc = sqlite_step_raw(stmt)
+    if rc == SQLITE_ROW {
+      let item = decode(cur) catch {
+        e => raise Decode(e)
+      }
+      out.push(item)
+    } else if rc == SQLITE_DONE {
+      break
+    } else {
+      let msg = @utf8.decode_lossy(sqlite_errmsg_raw(self.handle))
+      raise Backend(message="sqlite step failed (\{rc}): \{msg}")
+    }
+  }
+  out
+}
+
+///|
+pub impl @exec.Executor for SqliteDb with fn dialect(_self) {
+  @ast.Sqlite
+}
+
+///|
+pub impl @exec.Executor for SqliteDb with fn query_rows(
+  self,
+  rendered,
+) -> Array[@exec.Row] raise @exec.ExecError {
+  let stmt = self.prepare_and_bind(rendered)
+  defer sqlite_finalize_raw(stmt)
+  let count = sqlite_col_count_raw(stmt)
+  let col_names : Array[String] = []
+  for i in 0..<count {
+    col_names.push(@utf8.decode_lossy(sqlite_col_name_raw(stmt, i)))
+  }
+  let cur : SqliteCursor = { stmt, }
+  let rows : Array[@exec.Row] = []
+  while true {
+    let rc = sqlite_step_raw(stmt)
+    if rc == SQLITE_ROW {
+      let vals : Array[@ast.SqlValue] = []
+      for i in 0..<count {
+        let v = @exec.RowCursor::get_value(cur, i) catch {
+          e => raise Decode(e)
+        }
+        vals.push(v)
+      }
+      rows.push(@exec.Row::from_values(col_names, vals))
+    } else if rc == SQLITE_DONE {
+      break
+    } else {
+      let msg = @utf8.decode_lossy(sqlite_errmsg_raw(self.handle))
+      raise Backend(message="sqlite step failed (\{rc}): \{msg}")
+    }
+  }
+  rows
+}
+
+///|
+pub impl @exec.Executor for SqliteDb with fn for_each_cursor(
+  self,
+  rendered,
+  visit,
+) -> Unit raise @exec.ExecError {
+  let stmt = self.prepare_and_bind(rendered)
+  defer sqlite_finalize_raw(stmt)
+  let cur : SqliteCursor = { stmt, }
+  while true {
+    let rc = sqlite_step_raw(stmt)
+    if rc == SQLITE_ROW {
+      let keep_going = visit(cur) catch {
+        e => raise Decode(e)
+      }
+      if !keep_going {
+        break
+      }
+    } else if rc == SQLITE_DONE {
+      break
+    } else {
+      let msg = @utf8.decode_lossy(sqlite_errmsg_raw(self.handle))
+      raise Backend(message="sqlite step failed (\{rc}): \{msg}")
+    }
+  }
+}
+
+///|
+pub impl @exec.Executor for SqliteDb with fn exec_stmt(
+  self,
+  rendered,
+) -> UInt64 raise @exec.ExecError {
+  let stmt = self.prepare_and_bind(rendered)
+  defer sqlite_finalize_raw(stmt)
+  let rc = sqlite_step_raw(stmt)
+  if rc != SQLITE_DONE && rc != SQLITE_ROW {
+    let msg = @utf8.decode_lossy(sqlite_errmsg_raw(self.handle))
+    raise Backend(message="sqlite exec_stmt failed (\{rc}): \{msg}")
+  }
+  sqlite_changes_raw(self.handle).reinterpret_as_uint64()
+}

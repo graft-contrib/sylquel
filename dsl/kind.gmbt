@@ -1,0 +1,112 @@
+///|
+/// SQL semantic kind: pure literal/parameter scalar value.
+pub(all) struct Scalar {}
+
+///|
+/// SQL semantic kind: column reference or scalar/column expression.
+pub(all) struct Col {}
+
+///|
+/// SQL semantic kind: aggregate expression (disallowed in `WHERE` and nested aggregates).
+pub(all) struct Agg {}
+
+///|
+/// SQL semantic kind: window expression (disallowed in `WHERE` and `HAVING`).
+pub(all) struct Win {}
+
+///|
+/// Composite SQL expression kind preserving both operand kinds in binary expressions.
+/// Ensures `Filterable` holds if and only if BOTH operands are `Filterable` (preventing
+/// `WHERE` / nested-aggregate bypasses such as `col.eq(count_all())`), and `HavingAllowed`
+/// holds if and only if neither operand contains a window expression (`Win`).
+pub(all) struct Combined[L, R] {
+  left : L
+  right : R
+}
+
+///|
+/// Marker trait for SQL expression kinds permitted in `WHERE` / `JOIN ON` and inside aggregates.
+/// Implemented exclusively for `Scalar`, `Col`, and `Combined[L : Filterable, R : Filterable]`
+/// — NEVER for `Agg` or `Win`.
+pub trait Filterable {
+  fn is_filterable(Self) -> Bool
+}
+
+///|
+pub impl[L : Filterable, R : Filterable] Filterable for Combined[L, R] with fn is_filterable(
+  self,
+) {
+  self.left.is_filterable() && self.right.is_filterable()
+}
+
+///|
+/// Marker trait for SQL expression kinds permitted in `HAVING` clauses.
+/// Implemented for `Scalar`, `Col`, `Agg`, and `Combined[L : HavingAllowed, R : HavingAllowed]`
+/// — NEVER for `Win`.
+pub trait HavingAllowed {
+  fn is_having_allowed(Self) -> Bool
+}
+
+///|
+pub impl[L : HavingAllowed, R : HavingAllowed] HavingAllowed for Combined[L, R] with fn is_having_allowed(
+  self,
+) {
+  self.left.is_having_allowed() && self.right.is_having_allowed()
+}
+
+///|
+/// Join-semilattice metadata for SQL semantic kinds (`Scalar < Col < Agg < Win`).
+pub trait SqlKind {
+  fn kind_rank(Self) -> Int32
+  fn kind_name(Self) -> String
+}
+
+///|
+fn kind_meta_for_rank(rank : Int32) -> #(
+  name : String,
+  filterable : Bool,
+  having_allowed : Bool,
+) {
+  match rank {
+    0 => #(name = "scalar", filterable = true, having_allowed = true)
+    1 => #(name = "column", filterable = true, having_allowed = true)
+    2 => #(name = "aggregate", filterable = false, having_allowed = true)
+    _ => #(name = "window", filterable = false, having_allowed = false)
+  }
+}
+
+///|
+const BaseSqlKindImpls = @gen.sql_kind_impls! {
+  Scalar:0:scalar:fh,
+  Col:1:column:fh,
+  Agg:2:aggregate:h,
+  Win:3:window:-,
+}
+
+///|
+pub impl[L : SqlKind, R : SqlKind] SqlKind for Combined[L, R] with fn kind_rank(
+  self,
+) {
+  let lr = self.left.kind_rank()
+  let rr = self.right.kind_rank()
+  if lr >= rr {
+    lr
+  } else {
+    rr
+  }
+}
+
+///|
+pub impl[L : SqlKind, R : SqlKind] SqlKind for Combined[L, R] with fn kind_name(
+  self,
+) {
+  kind_meta_for_rank(SqlKind::kind_rank(self)).name
+}
+
+///|
+/// Subquery cardinality phantom type: guaranteed at most one row (scalar subquery).
+pub(all) struct One {}
+
+///|
+/// Subquery cardinality phantom type: arbitrary number of rows (`IN` / `EXISTS`).
+pub(all) struct Many {}

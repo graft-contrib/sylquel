@@ -1,0 +1,255 @@
+///|
+test "multi-dialect rendering and parameter placeholders" {
+  let stmt = @ast.SelectStmt::new(
+    [
+      @ast.SelectItem::new(.Column(table=Some("u"), name="id")),
+      @ast.SelectItem::new(
+        .Column(table=Some("u"), name="name"),
+        alias_="user_name",
+      ),
+    ],
+    from=@ast.Table(schema=None, name="users", alias_=Some("u")),
+    where_=@ast.Binary(
+      Binary(Column(table=Some("u"), name="age"), Ge, Param(Int32(18))),
+      And,
+      Like(
+        Column(table=Some("u"), name="name"),
+        Param(Text("a%")),
+        negated=false,
+        case_insensitive=true,
+      ),
+    ),
+    order_by=[
+      @ast.OrderItem::new(.Column(table=Some("u"), name="id"), dir=Desc),
+    ],
+    limit=@ast.Param(Int32(10)),
+  )
+  let cases = [
+    #(
+      dialect = @ast.Dialect::Postgres,
+      sql = "SELECT \"u\".\"id\", \"u\".\"name\" AS \"user_name\" FROM \"users\" AS \"u\" WHERE \"u\".\"age\" >= $1 AND \"u\".\"name\" ILIKE $2 ORDER BY \"u\".\"id\" DESC LIMIT $3",
+    ),
+    #(
+      dialect = @ast.Dialect::Sqlite,
+      sql = "SELECT \"u\".\"id\", \"u\".\"name\" AS \"user_name\" FROM \"users\" AS \"u\" WHERE \"u\".\"age\" >= ?1 AND LOWER(\"u\".\"name\") LIKE LOWER(?2) ORDER BY \"u\".\"id\" DESC LIMIT ?3",
+    ),
+    #(
+      dialect = @ast.Dialect::Mysql,
+      sql = "SELECT `u`.`id`, `u`.`name` AS `user_name` FROM `users` AS `u` WHERE `u`.`age` >= ? AND LOWER(`u`.`name`) LIKE LOWER(?) ORDER BY `u`.`id` DESC LIMIT ?",
+    ),
+  ]
+  for c in cases {
+    let rendered = @ast.render_select(stmt, c.dialect)
+    assert_eq(rendered.sql, c.sql)
+    assert_eq(rendered.params, [Int32(18), Text("a%"), Int32(10)])
+  }
+}
+
+///|
+test "identifier quoting escapes delimiters" {
+  assert_eq(@ast.quote_ident(.Postgres, "a\"b"), "\"a\"\"b\"")
+  assert_eq(@ast.quote_ident(.Mysql, "a`b"), "`a``b`")
+}
+
+///|
+test "parser handles joins, CTE, windows, and precedence" {
+  let sql =
+    #|WITH active AS (
+    #|  SELECT id, dept, salary FROM emp WHERE active = true
+    #|)
+    #|SELECT a.id, SUM(a.salary) OVER (PARTITION BY a.dept ORDER BY a.id DESC) AS running
+    #|FROM active a
+    #|LEFT JOIN dept d ON a.dept = d.id
+    #|WHERE a.salary >= $1 OR d.name = 'eng''s'
+    #|LIMIT 20 OFFSET 5
+  let stmt = @ast.parse_statement(sql)
+  @ast.verify_statement(stmt)
+  let rendered = @ast.render_statement(stmt, .Postgres)
+  assert_true(rendered.sql.contains("WITH \"active\" AS"))
+  assert_true(rendered.sql.contains("LEFT JOIN \"dept\" AS \"d\""))
+  assert_true(rendered.sql.contains("OVER (PARTITION BY"))
+  assert_true(rendered.sql.contains("'eng''s'"))
+  assert_true(rendered.sql.contains("LIMIT 20 OFFSET 5"))
+}
+
+///|
+test "parser handles DML statements" {
+  let ins = @ast.parse_statement(
+    "INSERT INTO users (id, name) VALUES ($1, $2) RETURNING id",
+  )
+  @ast.verify_statement(ins)
+  assert_eq(
+    @ast.render_statement(ins, .Mysql).sql,
+    "INSERT INTO `users` (`id`, `name`) VALUES (?, ?) RETURNING `id`",
+  )
+
+  let upd = @ast.parse_statement(
+    "UPDATE users SET name = $1 WHERE id = $2 RETURNING id",
+  )
+  @ast.verify_statement(upd)
+
+  let del = @ast.parse_statement("DELETE FROM users WHERE id = $1")
+  @ast.verify_statement(del)
+}
+
+///|
+test "parser reports errors on invalid SQL" {
+  let mut failed = false
+  ignore(@ast.parse_statement("SELECT FROM")) catch {
+    @ast.SqlParseError(..) => failed = true
+  }
+  assert_true(failed)
+}
+
+///|
+test "semantic verifier rejects invalid SQL semantics" {
+  let cases : Array[#(sql : String, check : (Error) -> Bool)] = [
+    #(
+      sql = "SELECT id FROM emp WHERE COUNT(*) > 1",
+      check = e => e is @ast.AggInWhere(func="COUNT"),
+    ),
+    #(
+      sql = "SELECT COUNT(SUM(x)) FROM t",
+      check = e => e is @ast.NestedAgg(outer="COUNT", inner="SUM"),
+    ),
+    #(
+      sql = "SELECT dept, COUNT(*) FROM emp",
+      check = e => e is @ast.UngroupedColumn(col="dept"),
+    ),
+    #(
+      sql = "SELECT (SELECT a, b FROM t2) FROM t1",
+      check = e => e is @ast.SubqueryCardinality(..),
+    ),
+    #(
+      sql = "INSERT INTO t (a, b) VALUES (1)",
+      check = e => e is @ast.InsertArityMismatch(columns=2, values=1),
+    ),
+  ]
+  for c in cases {
+    let mut matched = false
+    try {
+      let s = @ast.parse_statement(c.sql)
+      @ast.verify_statement(s)
+    } catch {
+      e => matched = (c.check)(e)
+    }
+    assert_true(matched)
+  }
+}
+
+///|
+test "semantic verifier accepts valid GROUP BY and HAVING" {
+  let s = @ast.parse_statement(
+    "SELECT dept, COUNT(*) AS cnt FROM emp GROUP BY dept HAVING COUNT(*) > 5",
+  )
+  @ast.verify_statement(s)
+}
+
+///|
+test "parser and verifier support named parameters :name in WHERE, HAVING, LIMIT and subqueries" {
+  let sql =
+    #|SELECT AVG(ranked.total) AS average, COUNT(*) AS customers
+    #|FROM (
+    #|  SELECT p.name AS customer, SUM(s.amount) AS total
+    #|  FROM person p
+    #|  JOIN sale s ON s.person = p.id
+    #|  WHERE s.amount >= :minimum
+    #|  GROUP BY p.id, p.name
+    #|  HAVING COUNT(*) > :threshold
+    #|  ORDER BY total DESC
+    #|  LIMIT :max_rows
+    #|) AS ranked
+  let s = @ast.parse_statement(sql)
+  @ast.verify_statement(s)
+  let rendered = @ast.render_statement(s, .Sqlite)
+  assert_true(rendered.sql.contains(":minimum"))
+  assert_true(rendered.sql.contains(":threshold"))
+  assert_true(rendered.sql.contains(":max_rows"))
+}
+
+///|
+test "SqlLexer preserves UTF-16 spans, comments, quoted idents, and surrogate pairs" {
+  let sql = "SELECT /* c */ 'a🚀b', \"col🚀\", 'x''y' -- end\n"
+  let toks = @ast.lex_sql(sql, include_comments=true)
+  assert_true(toks[0].kind is @ast.Ident("SELECT"))
+  assert_eq((toks[0].start, toks[0].end), (0, 6))
+  assert_true(toks[1].kind is @ast.Comment)
+  assert_eq(
+    sql.clamped_view(start=toks[1].start, end=toks[1].end).to_owned(),
+    "/* c */",
+  )
+  assert_true(toks[2].kind is @ast.Str("a🚀b"))
+  assert_true(toks[4].kind is @ast.QuotedIdent("col🚀"))
+  assert_true(toks[6].kind is @ast.Str("x'y"))
+  assert_true(toks[7].kind is @ast.Comment)
+  assert_true(toks[8].kind is @ast.Eof)
+
+  let strict_toks = @ast.lex_sql(sql)
+  assert_false(strict_toks.any(fn(t) { t.kind is @ast.Comment }))
+}
+
+///|
+test "SqlLexer recovers monotonically past invalid scalars, bare colon, and unterminated literals" {
+  let src = "a : 🚀 'open"
+  let lexer = @ast.SqlLexer::new(src, include_comments=true)
+  let t0 = lexer.next()
+  assert_true(t0.kind is @ast.Ident("a"))
+
+  let mut saw_colon = false
+  try {
+    ignore(lexer.next())
+  } catch {
+    @ast.SqlParseError(pos~, message~) => {
+      saw_colon = pos == 2 && message.contains("':'")
+      assert_true(lexer.pos() > pos)
+    }
+  }
+  assert_true(saw_colon)
+
+  let mut saw_emoji = false
+  try {
+    ignore(lexer.next())
+  } catch {
+    @ast.SqlParseError(pos~, message~) => {
+      saw_emoji = pos == 4 && message.contains("🚀")
+      assert_eq(lexer.pos(), 6)
+    }
+  }
+  assert_true(saw_emoji)
+
+  let mut saw_unterm = false
+  try {
+    ignore(lexer.next())
+  } catch {
+    @ast.SqlParseError(pos~, message~) => {
+      saw_unterm = pos == 7 && message.contains("unterminated string")
+      assert_eq(lexer.pos(), src.length())
+    }
+  }
+  assert_true(saw_unterm)
+  assert_true(lexer.next().kind is @ast.Eof)
+
+  let c_src = "SELECT /* open"
+  let c_lex = @ast.SqlLexer::new(c_src, include_comments=true)
+  ignore(c_lex.next())
+  let mut saw_c = false
+  try {
+    ignore(c_lex.next())
+  } catch {
+    @ast.SqlParseError(pos~, message~) => {
+      saw_c = pos == 7 && message.contains("unterminated block comment")
+      assert_eq(c_lex.pos(), c_src.length())
+    }
+  }
+  assert_true(saw_c)
+}
+
+///|
+test "upper_ascii preserves non-BMP surrogate pairs" {
+  let rendered = @ast.render_statement(
+    @ast.parse_statement("SELECT 'a🚀b', \"col🚀\" FROM \"t\""),
+    .Postgres,
+  )
+  assert_true(rendered.sql.contains("'a🚀b'"))
+  assert_true(rendered.sql.contains("\"col🚀\""))
+}

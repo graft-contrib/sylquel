@@ -1,0 +1,297 @@
+///|
+#derive(Eq, Debug)
+struct Account {
+  id : Int64
+  name : String
+  dept : String
+}
+
+///|
+fn decode_account(row : @exec.Row) -> Account raise @exec.DecodeError {
+  { id: row.decode_at(0), name: row.decode_at(1), dept: row.decode_at(2), }
+}
+
+///|
+test "TypedCol first-class predicates, aggregates, coalesce, and expr interop" {
+  let u_id : @dsl.TypedCol[Int64] = @dsl.TypedCol::new("id", table="u")
+  let u_name : @dsl.TypedCol[String] = @dsl.TypedCol::new("name", table="u")
+  let o_uid : @dsl.TypedCol[Int64] = @dsl.TypedCol::new("user_id", table="o")
+  let o_opt_uid : @dsl.TypedCol[Int64?] = @dsl.TypedCol::new(
+    "user_id",
+    table="o",
+  )
+  let o_amt : @dsl.TypedCol[Int64?] = @dsl.TypedCol::new("amount", table="o")
+
+  // Direct column predicates without .expr()
+  let p_eq = u_id.eq_col(o_uid)
+  let p_ne = u_id.ne_col(o_uid)
+  let p_eq_opt = u_id.eq_opt(o_opt_uid)
+  let p_ne_opt = u_id.ne_opt(o_opt_uid)
+  let p_vals = u_id.eq_val(1L).and_(u_id.ne_val(2L)).and_(
+    u_id.lt_val(10L),
+  ).and_(u_id.le_val(9L)).and_(u_id.gt_val(0L)).and_(u_id.ge_val(1L))
+  let p_range = u_id.between(1L, 100L).and_(u_id.in_vals([1L, 2L, 3L]))
+  let p_str = u_name.like("a%").and_(u_name.ilike("%ice"))
+  let p_null = o_amt.is_not_null().or_(o_amt.is_null())
+  let p_expr_cmp = u_id.eq_expr(@dsl.lit(42L)).and_(
+    u_id.ne_expr(@dsl.lit(0L)),
+  ).and_(u_id.gt_expr(@dsl.lit(10L))).and_(u_id.ge_expr(@dsl.lit(11L))).and_(
+    u_id.lt_expr(@dsl.lit(99L)),
+  ).and_(u_id.le_expr(@dsl.lit(98L)))
+
+  let eq_checks = [
+    #(expr = p_eq.to_ast(), sql = "\"u\".\"id\" = \"o\".\"user_id\""),
+    #(expr = p_ne.to_ast(), sql = "\"u\".\"id\" <> \"o\".\"user_id\""),
+    #(expr = p_eq_opt.to_ast(), sql = "\"u\".\"id\" = \"o\".\"user_id\""),
+    #(expr = p_ne_opt.to_ast(), sql = "\"u\".\"id\" <> \"o\".\"user_id\""),
+  ]
+  for c in eq_checks {
+    assert_eq(@ast.render_expr(c.expr, Postgres).sql, c.sql)
+  }
+  assert_true(@ast.render_expr(p_vals.to_ast(), Sqlite).sql.contains(">="))
+  assert_true(
+    @ast.render_expr(p_range.to_ast(), Postgres).sql.contains("BETWEEN"),
+  )
+  assert_true(@ast.render_expr(p_range.to_ast(), Postgres).sql.contains("IN ("))
+  assert_true(@ast.render_expr(p_str.to_ast(), Postgres).sql.contains("ILIKE"))
+  assert_true(
+    @ast.render_expr(p_null.to_ast(), Sqlite).sql.contains("IS NOT NULL"),
+  )
+  assert_true(
+    @ast.render_expr(p_expr_cmp.to_ast(), Postgres).sql.contains("<="),
+  )
+
+  // Direct coalesce & aggregates on TypedCol
+  let safe_amt : @dsl.Expr[Int64, @dsl.Combined[@dsl.Col, @dsl.Scalar]] = o_amt.coalesce(
+    @dsl.lit(0L),
+  )
+  let safe_amt_val : @dsl.Expr[Int64, @dsl.Col] = o_amt.coalesce_val(0L)
+  assert_eq(
+    @ast.render_expr(safe_amt.to_ast(), Postgres).sql,
+    "COALESCE(\"o\".\"amount\", $1)",
+  )
+  assert_eq(
+    @ast.render_expr(safe_amt_val.to_ast(), Postgres).sql,
+    "COALESCE(\"o\".\"amount\", $1)",
+  )
+
+  let agg_checks : Array[#(ast : @ast.SqlExpr, sql : String)] = [
+    #(
+      ast = (u_id.sum() : @dsl.Expr[Int64, @dsl.Agg]).to_ast(),
+      sql = "SUM(\"u\".\"id\")",
+    ),
+    #(
+      ast = (u_id.sum_opt() : @dsl.Expr[Int64?, @dsl.Agg]).to_ast(),
+      sql = "SUM(\"u\".\"id\")",
+    ),
+    #(
+      ast = (u_id.avg_opt() : @dsl.Expr[Double?, @dsl.Agg]).to_ast(),
+      sql = "AVG(\"u\".\"id\")",
+    ),
+    #(
+      ast = (u_id.min_opt() : @dsl.Expr[Int64?, @dsl.Agg]).to_ast(),
+      sql = "MIN(\"u\".\"id\")",
+    ),
+    #(
+      ast = (u_id.max_opt() : @dsl.Expr[Int64?, @dsl.Agg]).to_ast(),
+      sql = "MAX(\"u\".\"id\")",
+    ),
+    #(
+      ast = (u_id.count() : @dsl.Expr[Int64, @dsl.Agg]).to_ast(),
+      sql = "COUNT(\"u\".\"id\")",
+    ),
+    #(
+      ast = (u_name.count_distinct() : @dsl.Expr[Int64, @dsl.Agg]).to_ast(),
+      sql = "COUNT(DISTINCT \"u\".\"name\")",
+    ),
+  ]
+  for c in agg_checks {
+    assert_eq(@ast.render_expr(c.ast, Sqlite).sql, c.sql)
+  }
+
+  // Ordering and aliasing
+  assert_eq(u_name.as_("customer").alias_, Some("customer"))
+  assert_eq(u_name.asc().dir, @ast.OrderDir::Asc)
+  assert_eq(u_name.desc().dir, @ast.OrderDir::Desc)
+}
+
+///|
+test "DSL kind-combining lattice and Subquery cardinality primitives" {
+  let u_id : @dsl.TypedCol[Int64] = @dsl.TypedCol::new("id", table="u")
+  let u_name : @dsl.TypedCol[String] = @dsl.TypedCol::new("name", table="u")
+
+  // Mixing Col + Agg preserves both kinds in Combined[Col, Agg] (NOT Filterable)
+  let col_eq_agg : @dsl.Expr[Bool, @dsl.Combined[@dsl.Col, @dsl.Agg]] = u_id.eq_expr(
+    @dsl.count_all(),
+  )
+  assert_eq(@dsl.SqlKind::kind_rank(col_eq_agg.kind()), 2)
+  assert_eq(@dsl.SqlKind::kind_name(col_eq_agg.kind()), "aggregate")
+
+  // Symmetric Scalar + Agg and Agg + Col also yield Agg
+  let scalar_lt_agg : @dsl.Expr[Bool, @dsl.Combined[@dsl.Scalar, @dsl.Agg]] = @dsl.lit(
+    0L,
+  ).lt(@dsl.count_all())
+  assert_eq(@dsl.SqlKind::kind_rank(scalar_lt_agg.kind()), 2)
+  assert_eq(@dsl.SqlKind::kind_name(scalar_lt_agg.kind()), "aggregate")
+
+  let agg_plus_col : @dsl.Expr[Int64, @dsl.Combined[@dsl.Agg, @dsl.Col]] = @dsl.count_all().add(
+    u_id.expr(),
+  )
+  assert_eq(@dsl.SqlKind::kind_rank(agg_plus_col.kind()), 2)
+  assert_eq(@dsl.SqlKind::kind_name(agg_plus_col.kind()), "aggregate")
+
+  // Mixing any expression with Win yields Win (rejected by both WHERE and HAVING)
+  let col_eq_win : @dsl.Expr[Bool, @dsl.Combined[@dsl.Col, @dsl.Win]] = u_id.eq_expr(
+    @dsl.over(@dsl.count_all()),
+  )
+  assert_eq(@dsl.SqlKind::kind_rank(col_eq_win.kind()), 3)
+  assert_eq(@dsl.SqlKind::kind_name(col_eq_win.kind()), "window")
+
+  // Filterable combinations stay Filterable
+  let filter_ok = u_id.eq_expr(@dsl.lit(10L)).and_(u_name.eq_val("alice"))
+  assert_eq(@dsl.SqlKind::kind_name(filter_ok.kind()), "column")
+
+  // Subquery[T, One] -> scalar_subquery and Subquery[T, Many] -> in_subquery
+  let count_stmt = @ast.SelectStmt::new(
+    [@ast.SelectItem::new(@dsl.count_all().to_ast())],
+    from=@ast.Table(schema=None, name="users", alias_=None),
+    limit=@ast.Param(Int64(1L)),
+  )
+  let ids_stmt = @ast.SelectStmt::new(
+    [@ast.SelectItem::new(Column(table=None, name="user_id"))],
+    from=@ast.Table(schema=None, name="orders", alias_=None),
+  )
+  let sub_one : @dsl.Subquery[Int64, @dsl.One] = @dsl.Subquery::from_stmt(
+    count_stmt,
+  )
+  let sub_many : @dsl.Subquery[Int64, @dsl.Many] = @dsl.Subquery::from_stmt(
+    ids_stmt,
+  )
+  let in_pred = u_id.in_subquery(sub_many)
+  let scalar_pred = @dsl.scalar_subquery(sub_one).gt_val(0L)
+  let expr_in = u_id.expr().in_subquery(sub_many, negated=true)
+  assert_true(
+    @ast.render_expr(in_pred.to_ast(), Sqlite).sql.contains("IN (SELECT"),
+  )
+  assert_true(
+    @ast.render_expr(scalar_pred.to_ast(), Sqlite).sql.contains(
+      "(SELECT COUNT(*)",
+    ),
+  )
+  assert_true(
+    @ast.render_expr(expr_in.to_ast(), Sqlite).sql.contains("NOT IN (SELECT"),
+  )
+}
+
+///|
+impl @exec.FromRow for Account with from_row(row) {
+  decode_account(row)
+}
+
+///|
+fn insert_fetch_one_using(ins : @dsl.InsertQuery) using (
+  sess : @exec.Session,
+) -> Account raise @exec.ExecError {
+  ins.fetch_one(sess)
+}
+
+///|
+fn delete_exec_using(del : @dsl.DeleteQuery) using (
+  sess : @exec.Session,
+) -> UInt64 raise @exec.ExecError {
+  del.exec(sess)
+}
+
+///|
+test "typed InsertQuery::set_val, RETURNING, and direct DML exec/fetch on Executor and Session" {
+  let mock = @exec.MockExecutor::new(dialect=Postgres)
+  given sess : @exec.Session = @exec.Session::new(mock)
+  let id_col : @dsl.TypedCol[Int64] = @dsl.TypedCol::new("id")
+  let name_col : @dsl.TypedCol[String] = @dsl.TypedCol::new("name")
+  let dept_col : @dsl.TypedCol[String] = @dsl.TypedCol::new("dept")
+
+  // Typed set_val + ON CONFLICT + RETURNING
+  let upsert = @dsl.insert_into("accounts").set_val(id_col, 10L).set_val(
+    name_col,
+    "ada",
+  ).set_val(dept_col, "math").on_conflict_do_update(
+    ["id"],
+    ["name", "dept"],
+  ).returning([id_col.to_item(), name_col.to_item(), dept_col.to_item()])
+  let rendered = upsert.render(Postgres)
+  assert_eq(
+    rendered.sql,
+    "INSERT INTO \"accounts\" (\"id\", \"name\", \"dept\") VALUES ($1, $2, $3) ON CONFLICT (\"id\") DO UPDATE SET \"name\" = excluded.\"name\", \"dept\" = excluded.\"dept\" RETURNING \"id\", \"name\", \"dept\"",
+  )
+  assert_eq(rendered.params, [Int64(10L), Text("ada"), Text("math")])
+  mock.push_rows(
+    [
+      @exec.Row::from_values(
+        ["id", "name", "dept"],
+        [Int64(10L), Text("ada"), Text("math")],
+      ),
+    ],
+  )
+  let inserted = insert_fetch_one_using(upsert)
+  assert_eq(inserted, Account::{ id: 10L, name: "ada", dept: "math", })
+
+  // UpdateQuery::returning + fetch_opt
+  let upd = @dsl.update_table("accounts").set_val(dept_col, "research").filter(
+    id_col.eq_val(10L),
+  ).returning([id_col.to_item(), name_col.to_item(), dept_col.to_item()])
+  assert_eq(
+    upd.render(Sqlite).sql,
+    "UPDATE \"accounts\" SET \"dept\" = ?1 WHERE \"id\" = ?2 RETURNING \"id\", \"name\", \"dept\"",
+  )
+  mock.push_rows(
+    [
+      @exec.Row::from_values(
+        ["id", "name", "dept"],
+        [Int64(10L), Text("ada"), Text("research")],
+      ),
+    ],
+  )
+  let updated : Account? = upd.fetch_opt(mock)
+  assert_eq(updated, Some(Account::{ id: 10L, name: "ada", dept: "research", }))
+
+  // DeleteQuery::returning + exec
+  let del = @dsl.delete_from("accounts").filter(id_col.eq_val(10L)).returning(
+    [id_col.to_item(), name_col.to_item(), dept_col.to_item()],
+  )
+  assert_eq(
+    del.render(Postgres).sql,
+    "DELETE FROM \"accounts\" WHERE \"id\" = $1 RETURNING \"id\", \"name\", \"dept\"",
+  )
+  mock.push_affected(1UL)
+  assert_eq(delete_exec_using(del), 1UL)
+}
+
+///|
+test "InsertQuery::render shifts RETURNING placeholders without rewriting single-quoted literals" {
+  let id_col : @dsl.TypedCol[Int64] = @dsl.TypedCol::new("id")
+  let name_col : @dsl.TypedCol[String] = @dsl.TypedCol::new("name")
+  let ret_expr : @dsl.Expr[String, @dsl.Col] = @dsl.Expr::from_ast(
+    @ast.Func(
+      name="CONCAT",
+      args=[Literal(Text("price $1 '?2' ")), Param(Text("ok"))],
+      distinct=false,
+    ),
+    @dsl.Col::{ },
+  )
+  let upsert = @dsl.insert_into("items").set_val(id_col, 1L).set_val(
+    name_col,
+    "widget",
+  ).on_conflict_do_update(["id"], ["name"]).returning([ret_expr.as_("note")])
+  let pg = upsert.render(Postgres)
+  assert_eq(
+    pg.sql,
+    "INSERT INTO \"items\" (\"id\", \"name\") VALUES ($1, $2) ON CONFLICT (\"id\") DO UPDATE SET \"name\" = excluded.\"name\" RETURNING CONCAT('price $1 ''?2'' ', $3) AS \"note\"",
+  )
+  assert_eq(pg.params, [Int64(1L), Text("widget"), Text("ok")])
+  let sq = upsert.render(Sqlite)
+  assert_eq(
+    sq.sql,
+    "INSERT INTO \"items\" (\"id\", \"name\") VALUES (?1, ?2) ON CONFLICT (\"id\") DO UPDATE SET \"name\" = excluded.\"name\" RETURNING CONCAT('price $1 ''?2'' ', ?3) AS \"note\"",
+  )
+  assert_eq(sq.params, [Int64(1L), Text("widget"), Text("ok")])
+}

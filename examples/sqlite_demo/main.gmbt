@@ -1,0 +1,290 @@
+///|
+#derive(Eq, Debug)
+#@sylquel.table("person", pk="id")
+pub(all) struct Person {
+  id : Int64
+  name : String
+  dept_id : Int64
+  manager_id : Int64?
+}
+
+///|
+#derive(Eq, Debug)
+#@sylquel.table("sale", pk="id")
+pub(all) struct Sale {
+  id : Int64
+  person : Int64
+  amount : Int64
+}
+
+///|
+#derive(Eq, Debug)
+#@sylquel.table("dept", pk="id")
+pub(all) struct Dept {
+  id : Int64
+  title : String
+}
+
+///|
+struct Dollars {
+  value : Int64
+}
+
+///|
+#warnings("-unused_type_declaration-struct_never_constructed")
+struct CentsSlot {}
+
+///|
+impl @row.SqlParamSlot for CentsSlot {
+  type Value = Dollars
+  fn encode_slot(_self, d) {
+    @sylquel.SqlValue::Int64(d.value * 100L)
+  }
+}
+
+///|
+pub const Details = select! {
+  from person as p
+  left_join sale as s on s.person == p.id
+  select {
+    customer: p.name,
+    amount: s.amount,
+  }
+  order_by p.id asc, s.id asc
+}
+
+///|
+pub const Ranking = select! {
+  from person as p
+  inner_join sale as s on s.person == p.id
+  select {
+    customer: p.name,
+    total: sum(s.amount),
+    sales: count(),
+  }
+  where s.amount >= :minimum
+  group_by p.id, p.name
+  having count() > :threshold
+  order_by total desc
+  limit :max_rows
+}
+
+///|
+pub const Overall = select! {
+  from Ranking as ranked
+  select {
+    average: avg(ranked.total),
+    customers: count(),
+  }
+}
+
+///|
+pub const InsertPersonRet = sql#|INSERT INTO person (id, name, dept_id, manager_id)
+  #|VALUES (:id, :name, :dept_id, NULL)
+  #|RETURNING id, name
+
+///|
+pub const DeletePersonById = sql#|DELETE FROM person WHERE id = :id
+
+///|
+fn[T : Eq] expect_eq(actual : T, expected : T, label : String) -> Unit {
+  if actual != expected {
+    abort("\{label} mismatch")
+  }
+}
+
+///|
+fn seed(sess : @sylquel.Session) -> Unit raise Error {
+  sess.with_tx(
+    () => {
+      for d in [
+        Dept::{ id: 1L, title: "eng", },
+        Dept::{ id: 2L, title: "ops", },
+      ] {
+        ignore(@row.insert_struct("dept", d).exec(sess))
+      }
+      let people : Array[Person] = [
+        { id: 1L, name: "alice", dept_id: 1L, manager_id: None, },
+        { id: 2L, name: "bob", dept_id: 1L, manager_id: Some(1L), },
+        { id: 3L, name: "carol", dept_id: 2L, manager_id: Some(1L), },
+      ]
+      for p in people {
+        ignore(@row.insert_struct("person", p).exec(sess))
+      }
+      let sales : Array[Sale] = [
+        { id: 101L, person: 1L, amount: 1000L, },
+        { id: 102L, person: 1L, amount: 800L, },
+        { id: 103L, person: 2L, amount: 1300L, },
+        { id: 104L, person: 2L, amount: 200L, },
+      ]
+      for s in sales {
+        ignore(@row.insert_struct("sale", s).exec(sess))
+      }
+    },
+  )
+}
+
+///|
+fn run_demo() -> Unit raise Error {
+  let db = @sqlite.SqliteDb::open_memory()
+  defer db.close()
+  let sess = @sylquel.Session::new(db)
+
+  db.exec_raw("CREATE TABLE dept (id INTEGER PRIMARY KEY, title TEXT NOT NULL)")
+  db.exec_raw(
+    "CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT NOT NULL, dept_id INTEGER NOT NULL, manager_id INTEGER)",
+  )
+  db.exec_raw(
+    "CREATE TABLE sale (id INTEGER PRIMARY KEY, person INTEGER NOT NULL, amount INTEGER NOT NULL)",
+  )
+  seed(sess)
+
+  let rolled_back = try {
+    sess.with_tx(
+      () => {
+        ignore(
+          @row.insert_struct(
+            "person",
+            Person::{ id: 99L, name: "ghost", dept_id: 1L, manager_id: None, },
+          ).exec(sess),
+        )
+        raise @sylquel.ExecError::NotFound
+      },
+    )
+    false
+  } catch {
+    _ => true
+  }
+  expect_eq(rolled_back, true, "tx rollback")
+
+  let people = @row.from[Person]("person", alias_="p")
+  let sales = @row.from[Sale]("sale", alias_="s")
+  let depts = @row.from[Dept]("dept", alias_="d")
+
+  let details_q = people.left_join(sales, (p, s) => p.id.eq(s.person)).order_by(
+    (p, s) => [p.id.asc(), s.id.asc()],
+  ).select(
+    (p, s) => #(
+      customer = p.name,
+      amount = s.amount,
+      safe_amount = s.amount.coalesce(0L),
+    ),
+  )
+  let detail_rows = details_q.fetch_all(sess)
+  expect_eq(detail_rows.length(), 5, "details count")
+  expect_eq(detail_rows[4].customer, "carol", "left join unmatched customer")
+  expect_eq(detail_rows[4].amount, None, "left join nullable amount")
+  expect_eq(detail_rows[4].safe_amount, 0L, "coalesce Int64? -> Int64")
+
+  let ranking_q = people.inner_join(sales, (p, s) => p.id.eq(s.person)).filter(
+    (_p, s) => s.amount.ge(500L),
+  ).group_by((p, _s) => #(id = p.id, name = p.name)).having(
+    (_g, _p, _s) => @row.count_all().gt(0L),
+  ).select(
+    (g, _p, s) => #(
+      customer = g.name,
+      total = s.amount.sum(),
+      sales = @row.count_all(),
+    ),
+  ).order_by(r => [r.total.desc()]).limit(2L)
+
+  let overall_q = @row.with_cte(
+    ranking_q,
+    "ranked",
+    ranked => ranked.group_all().select(
+      r => #(average = r.total.avg_opt(), customers = @row.count_all()),
+    ),
+  )
+  let overall = overall_q.fetch_one(sess)
+  expect_eq(overall.average, Some(1550.0), "cte overall avg")
+  expect_eq(overall.customers, 2L, "cte overall customers")
+
+  let three_way = people.inner_join(
+    sales,
+    (p, s) => p.id.eq(s.person),
+  ).inner_join(depts, (p, _s, d) => p.dept_id.eq(d.id)).select(
+    (p, s, d) => #(
+      person_id = p.id,
+      sale_id = s.id,
+      dept = d.title,
+      tier = @row.case_().when(s.amount.ge(1000L), "high").else_("std"),
+      rn = @row.row_number().over(
+        partition_by=[p.id.to_ast()],
+        order_by=[s.amount.desc()],
+      ),
+    ),
+  ).order_by(r => [r.person_id.asc(), r.rn.asc()])
+  let ranked_sales = three_way.fetch_all(sess)
+  expect_eq(ranked_sales.length(), 4, "3-way join count")
+  expect_eq(ranked_sales[0].tier, "high", "case tier")
+  expect_eq(ranked_sales[0].rn, 1L, "window row_number")
+
+  let mgrs = @row.from[Person]("person", alias_="m")
+  let org = people.left_join(mgrs, (p, m) => p.manager_id.eq(m.id)).order_by(
+    (p, _m) => [p.id.asc()],
+  ).select((p, m) => #(employee = p.name, manager = m.name))
+  let org_rows = org.fetch_all(sess)
+  expect_eq(org_rows[0].manager, None, "root manager")
+  expect_eq(org_rows[1].manager, Some("alice"), "bob manager")
+
+  let idle = people.where_not_exists(sales, (p, s) => s.person.eq(p.id)).drop[(
+    "dept_id",
+    "manager_id",
+  )]().fetch_all(sess)
+  expect_eq(idle.length(), 1, "idle count")
+  expect_eq(idle[0].name, "carol", "idle buyer")
+
+  let big_sales = @row.bind_params(
+    #(min_amount = @row.Int64Slot::{ }, dept = @row.StringSlot::{ }),
+    #(min_amount = 1000L, dept = "eng"),
+    (min_amt, target_dept) => people.inner_join(
+      sales,
+      (p, s) => p.id.eq(s.person),
+    ).inner_join(depts, (p, _s, d) => p.dept_id.eq(d.id)).filter(
+      (_p, s, d) => s.amount.ge(min_amt).and_(d.title.eq(target_dept)),
+    ).select((p, s, _d) => #(customer = p.name, amount = s.amount)).order_by(
+      r => [r.amount.desc()],
+    ),
+  )
+  let big_rows = big_sales.fetch_all(sess)
+  expect_eq(big_rows.length(), 2, "bind_params count")
+  expect_eq(big_rows[0].amount, 1300L, "bind_params top sale")
+
+  let cents_q = @row.bind_params(
+    #(budget = CentsSlot::{ }),
+    #(budget = Dollars::{ value: 25L, }),
+    budget => sales.select(s => #(id = s.id, budget_cents = budget)),
+  )
+  expect_eq(cents_q.render(Sqlite).params, [Int64(2500L)], "cents slot params")
+
+  let details_dsl = Details::all(db)
+  let ranking_dsl = Ranking::all(db, minimum=500L, threshold=0L, max_rows=2L)
+  let overall_dsl = Overall::one(db, minimum=500L, threshold=0L, max_rows=2L)
+  expect_eq(details_dsl.length(), detail_rows.length(), "select! details len")
+  expect_eq(details_dsl[4].amount, None, "select! left join null")
+  expect_eq(ranking_dsl[0].total, 1800L, "select! ranking #1")
+  expect_eq(ranking_dsl[1].total, 1300L, "select! ranking #2")
+  expect_eq(overall_dsl.average, overall.average, "select! overall avg")
+  expect_eq(overall_dsl.customers, overall.customers, "select! overall count")
+
+  let dave = InsertPersonRet::one(db, id=4L, name="dave", dept_id=2L)
+  expect_eq(dave.name, "dave", "insert returning")
+  let patched = @row.update_patch[Person](
+    "person",
+    #(id = None, name = Some("david"), dept_id = None, manager_id = None),
+    p => p.id.eq(4L),
+  ).exec(sess)
+  expect_eq(patched, 1UL, "update_patch affected")
+  expect_eq(DeletePersonById::exec(db, id=4L), 1UL, "delete affected")
+
+  println(
+    "sylquel sqlite_demo OK: details=\{details_dsl.length()}, top=\{ranking_dsl[0].customer}(\{ranking_dsl[0].total}), overall_avg=\{overall.average.unwrap()}, idle=\{idle[0].name}",
+  )
+}
+
+///|
+fn main {
+  run_demo() catch {
+    e => abort("sqlite_demo failed: \{e}")
+  }
+}

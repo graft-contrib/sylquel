@@ -1,0 +1,132 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/sylquel_sqlite_demo"
+
+import {
+  "graft-contrib/sylquel/ast",
+  "graft-contrib/sylquel/dsl",
+  "graft-contrib/sylquel/exec",
+  "moonbitlang/core/debug",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+type CentsSlot
+
+pub(all) struct DeletePersonById {
+}
+pub fn DeletePersonById::exec(&@exec.Executor, id~ : Int64) -> UInt64 raise @exec.ExecError
+pub fn DeletePersonById::sql(dialect? : @ast.Dialect) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Dept {
+  id : Int64
+  title : String
+}
+pub fn Dept::cols(alias_? : String) -> DeptTable
+pub fn Dept::table_meta() -> @exec.TableMeta[Self, Int64]
+pub impl @exec.FromRow for Dept
+
+pub struct DeptTable {
+  id : @dsl.TypedCol[Int64]
+  title : @dsl.TypedCol[String]
+}
+
+pub(all) struct Details {
+}
+pub fn Details::all(&@exec.Executor) -> Array[DetailsRow] raise @exec.ExecError
+pub fn Details::one(&@exec.Executor) -> DetailsRow raise @exec.ExecError
+pub fn Details::opt(&@exec.Executor) -> DetailsRow? raise @exec.ExecError
+pub fn Details::query() -> @exec.Query[DetailsRow]
+pub fn Details::sql(dialect? : @ast.Dialect) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DetailsRow {
+  customer : String
+  amount : Int64?
+}
+
+type Dollars
+
+pub(all) struct InsertPersonRet {
+}
+pub fn InsertPersonRet::all(&@exec.Executor, id~ : Int64, name~ : String, dept_id~ : Int64) -> Array[InsertPersonRetRow] raise @exec.ExecError
+pub fn InsertPersonRet::one(&@exec.Executor, id~ : Int64, name~ : String, dept_id~ : Int64) -> InsertPersonRetRow raise @exec.ExecError
+pub fn InsertPersonRet::opt(&@exec.Executor, id~ : Int64, name~ : String, dept_id~ : Int64) -> InsertPersonRetRow? raise @exec.ExecError
+pub fn InsertPersonRet::query(id~ : Int64, name~ : String, dept_id~ : Int64) -> @exec.Query[InsertPersonRetRow]
+pub fn InsertPersonRet::sql(dialect? : @ast.Dialect) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct InsertPersonRetRow {
+  id : Int64
+  name : String
+}
+
+pub(all) struct Overall {
+}
+pub fn Overall::all(&@exec.Executor, minimum~ : Int64, threshold~ : Int64, max_rows~ : Int64) -> Array[OverallRow] raise @exec.ExecError
+pub fn Overall::one(&@exec.Executor, minimum~ : Int64, threshold~ : Int64, max_rows~ : Int64) -> OverallRow raise @exec.ExecError
+pub fn Overall::opt(&@exec.Executor, minimum~ : Int64, threshold~ : Int64, max_rows~ : Int64) -> OverallRow? raise @exec.ExecError
+pub fn Overall::query(minimum~ : Int64, threshold~ : Int64, max_rows~ : Int64) -> @exec.Query[OverallRow]
+pub fn Overall::sql(dialect? : @ast.Dialect) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct OverallRow {
+  average : Double?
+  customers : Int64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Person {
+  id : Int64
+  name : String
+  dept_id : Int64
+  manager_id : Int64?
+}
+pub fn Person::cols(alias_? : String) -> PersonTable
+pub fn Person::table_meta() -> @exec.TableMeta[Self, Int64]
+pub impl @exec.FromRow for Person
+
+pub struct PersonTable {
+  id : @dsl.TypedCol[Int64]
+  name : @dsl.TypedCol[String]
+  dept_id : @dsl.TypedCol[Int64]
+  manager_id : @dsl.TypedCol[Int64?]
+}
+
+pub(all) struct Ranking {
+}
+pub fn Ranking::all(&@exec.Executor, minimum~ : Int64, threshold~ : Int64, max_rows~ : Int64) -> Array[RankingRow] raise @exec.ExecError
+pub fn Ranking::one(&@exec.Executor, minimum~ : Int64, threshold~ : Int64, max_rows~ : Int64) -> RankingRow raise @exec.ExecError
+pub fn Ranking::opt(&@exec.Executor, minimum~ : Int64, threshold~ : Int64, max_rows~ : Int64) -> RankingRow? raise @exec.ExecError
+pub fn Ranking::query(minimum~ : Int64, threshold~ : Int64, max_rows~ : Int64) -> @exec.Query[RankingRow]
+pub fn Ranking::sql(dialect? : @ast.Dialect) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RankingRow {
+  customer : String
+  total : Int64
+  sales : Int64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Sale {
+  id : Int64
+  person : Int64
+  amount : Int64
+}
+pub fn Sale::cols(alias_? : String) -> SaleTable
+pub fn Sale::table_meta() -> @exec.TableMeta[Self, Int64]
+pub impl @exec.FromRow for Sale
+
+pub struct SaleTable {
+  id : @dsl.TypedCol[Int64]
+  person : @dsl.TypedCol[Int64]
+  amount : @dsl.TypedCol[Int64]
+}
+
+// Type aliases
+
+// Traits

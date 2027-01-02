@@ -1,0 +1,136 @@
+///|
+#derive(Eq, Debug)
+struct OrderSummary {
+  customer : String
+  total : Int64
+}
+
+///|
+test "root sylquel end-to-end across dialects" {
+  let db = @sylquel.MockExecutor::new(dialect=Postgres)
+  let c_id : @sylquel.TypedCol[Int64] = @dsl.TypedCol::new("id", table="c")
+  let c_name : @sylquel.TypedCol[String] = @dsl.TypedCol::new("name", table="c")
+  let o_cid : @sylquel.TypedCol[Int64] = @dsl.TypedCol::new(
+    "customer_id",
+    table="o",
+  )
+  let o_amt : @sylquel.TypedCol[Int64] = @dsl.TypedCol::new("amount", table="o")
+
+  let stmt = @dynamic.select(
+    [c_name.to_ast() |> @ast.SelectItem::new, o_amt.sum().as_("total")],
+  ).from("customers", alias_="c").inner_join(
+    "orders",
+    @dynamic.table_col("c", "id").eq(@dynamic.table_col("o", "customer_id")),
+    alias_="o",
+  ).group_by([@dynamic.table_col("c", "name")]).having(
+    @dynamic.sum(@dynamic.table_col("o", "amount")).ge(@dynamic.val(100L)),
+  ).order_by([c_name.asc()]).build()
+  ignore(c_id.eq_col(o_cid))
+  let q : @sylquel.Query[OrderSummary] = @sylquel.Query::with_decoder(
+    Select(stmt),
+    row => { { customer: row.decode_at(0), total: row.decode_at(1), } },
+  )
+  q.verify()
+
+  db.push_rows(
+    [
+      @sylquel.Row::from_values(
+        ["name", "total"],
+        [Text("alice"), Int64(250L)],
+      ),
+    ],
+  )
+  let summaries = @sylquel.fetch_all(db, q)
+  assert_eq(summaries, [{ customer: "alice", total: 250L, }])
+  assert_eq(
+    q.render(Mysql).sql,
+    "SELECT `c`.`name`, SUM(`o`.`amount`) AS `total` FROM `customers` AS `c` INNER JOIN `orders` AS `o` ON `c`.`id` = `o`.`customer_id` GROUP BY `c`.`name` HAVING SUM(`o`.`amount`) >= ? ORDER BY `c`.`name` ASC",
+  )
+  assert_eq(
+    q.render(Sqlite).sql,
+    "SELECT \"c\".\"name\", SUM(\"o\".\"amount\") AS \"total\" FROM \"customers\" AS \"c\" INNER JOIN \"orders\" AS \"o\" ON \"c\".\"id\" = \"o\".\"customer_id\" GROUP BY \"c\".\"name\" HAVING SUM(\"o\".\"amount\") >= ?1 ORDER BY \"c\".\"name\" ASC",
+  )
+
+  // Verify AST parse -> verify -> render roundtrip via root re-exports
+  let parsed = @sylquel.parse_select(
+    "SELECT id, name FROM customers WHERE id = $1 ORDER BY name ASC",
+  )
+  @sylquel.verify_select(parsed)
+  assert_eq(
+    @sylquel.render_select(parsed, Postgres).sql,
+    "SELECT \"id\", \"name\" FROM \"customers\" WHERE \"id\" = $1 ORDER BY \"name\" ASC",
+  )
+}
+
+///|
+#derive(Eq, Debug)
+struct AccountRow {
+  id : Int64
+  name : String
+  dept : String
+}
+
+///|
+test "root session helpers resolve implicit Session via given/using for SELECT and DML" {
+  let mock = @sylquel.MockExecutor::new(dialect=Postgres)
+  let meta : @sylquel.TableMeta[AccountRow, Int64] = @sylquel.TableMeta::new(
+    "users",
+    "id",
+    ["id", "name", "dept"],
+    row => {
+      id: row.decode_at(0),
+      name: row.decode_at(1),
+      dept: row.decode_at(2),
+    },
+  )
+  mock.push_rows(
+    [
+      @sylquel.Row::from_values(
+        ["id", "name", "dept"],
+        [Int64(1L), Text("alice"), Text("eng")],
+      ),
+    ],
+  )
+  given sess : @sylquel.Session = @sylquel.Session::new(mock)
+  assert_eq(
+    @sylquel.find_by_id(meta, 1L),
+    Some(AccountRow::{ id: 1L, name: "alice", dept: "eng", }),
+  )
+
+  let u_id : @sylquel.TypedCol[Int64] = @dsl.TypedCol::new("id")
+  let u_name : @sylquel.TypedCol[String] = @dsl.TypedCol::new("name")
+  let ins = @sylquel.insert_into("users").columns(["id", "name"]).values(
+    [Int64(2L), Text("bob")],
+  ).on_conflict_do_update(["id"], ["name"])
+  assert_eq(
+    ins.render(Sqlite).sql,
+    "INSERT INTO \"users\" (\"id\", \"name\") VALUES (?1, ?2) ON CONFLICT (\"id\") DO UPDATE SET \"name\" = excluded.\"name\"",
+  )
+  assert_eq(
+    ins.render(Mysql).sql,
+    "INSERT INTO `users` (`id`, `name`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)",
+  )
+  mock.push_affected(1UL)
+  assert_eq(@sylquel.exec_insert(ins), 1UL)
+
+  let upd = @sylquel.update_table("users").set_val(u_name, "robert").filter(
+    u_id.eq_val(2L),
+  )
+  mock.push_affected(1UL)
+  assert_eq(@sylquel.exec_update(upd), 1UL)
+  assert_eq(
+    mock.last_sql().unwrap().sql,
+    "UPDATE \"users\" SET \"name\" = $1 WHERE \"id\" = $2",
+  )
+
+  let del = @sylquel.delete_from("users").filter(u_id.eq_val(2L))
+  mock.push_affected(1UL)
+  assert_eq(@sylquel.exec_delete(del), 1UL)
+  assert_eq(
+    mock.last_sql().unwrap().sql,
+    "DELETE FROM \"users\" WHERE \"id\" = $1",
+  )
+
+  mock.push_affected(1UL)
+  assert_eq(@sylquel.delete_by_id(meta, 1L), 1UL)
+}

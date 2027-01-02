@@ -1,0 +1,1691 @@
+///|
+fn rewrite_expr_params(
+  expr : @ast.SqlExpr,
+  hint_ty : @elab.Ty?,
+  scope : Array[ScopeEntry],
+  tables : Map[String, TableSchema],
+  ctes : Map[String, Array[(String, @elab.Ty)]],
+  has_group_by : Bool,
+  pc : ParamCollector,
+) -> @ast.SqlExpr {
+  match expr {
+    NamedParam(pname) => Placeholder(pc.record(pname, hint_ty))
+    Unary(op, inner) =>
+      Unary(
+        op,
+        rewrite_expr_params(
+          inner,
+          hint_ty,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          pc,
+        ),
+      )
+    Binary(l, op, r) => {
+      let hints = #(
+        left = if r is NamedParam(_) {
+          match infer_expr_ty(l, scope, tables, ctes, has_group_by) {
+            Ok(t) => Some(t)
+            Err(_) => None
+          }
+        } else {
+          None
+        },
+        right = if l is NamedParam(_) {
+          match infer_expr_ty(r, scope, tables, ctes, has_group_by) {
+            Ok(t) => Some(t)
+            Err(_) => None
+          }
+        } else {
+          None
+        },
+      )
+      let l2 = rewrite_expr_params(
+        l,
+        hints.right,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        pc,
+      )
+      let r2 = rewrite_expr_params(
+        r,
+        hints.left,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        pc,
+      )
+      Binary(l2, op, r2)
+    }
+    IsNull(inner, negated~) =>
+      IsNull(
+        rewrite_expr_params(inner, None, scope, tables, ctes, has_group_by, pc),
+        negated~,
+      )
+    InList(lhs, items, negated~) => {
+      let lhs_ty : @elab.Ty? = match infer_expr_ty(
+        lhs,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+      ) {
+        Ok(t) => Some(t)
+        Err(_) => None
+      }
+      let lhs2 = rewrite_expr_params(
+        lhs,
+        None,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        pc,
+      )
+      let items2 = items.map(
+        fn(it) {
+          rewrite_expr_params(it, lhs_ty, scope, tables, ctes, has_group_by, pc)
+        },
+      )
+      InList(lhs2, items2, negated~)
+    }
+    InSubquery(lhs, sub, negated~) =>
+      InSubquery(
+        rewrite_expr_params(lhs, None, scope, tables, ctes, has_group_by, pc),
+        rewrite_select_params(sub, tables, ctes, pc),
+        negated~,
+      )
+    Between(x, lo, hi, negated~) => {
+      let x_ty : @elab.Ty? = match infer_expr_ty(
+        x,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+      ) {
+        Ok(t) => Some(t)
+        Err(_) => None
+      }
+      Between(
+        rewrite_expr_params(x, None, scope, tables, ctes, has_group_by, pc),
+        rewrite_expr_params(lo, x_ty, scope, tables, ctes, has_group_by, pc),
+        rewrite_expr_params(hi, x_ty, scope, tables, ctes, has_group_by, pc),
+        negated~,
+      )
+    }
+    Like(l, r, negated~, case_insensitive~) =>
+      Like(
+        rewrite_expr_params(
+          l,
+          Some(@elab.Ty::Prim(String)),
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          pc,
+        ),
+        rewrite_expr_params(
+          r,
+          Some(@elab.Ty::Prim(String)),
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          pc,
+        ),
+        negated~,
+        case_insensitive~,
+      )
+    Case(operand~, branches~, else_~) => {
+      let op2 = operand.map(
+        fn(o) {
+          rewrite_expr_params(o, None, scope, tables, ctes, has_group_by, pc)
+        },
+      )
+      let br2 = branches.map(
+        fn(br) {
+          (
+            rewrite_expr_params(
+              br.0,
+              None,
+              scope,
+              tables,
+              ctes,
+              has_group_by,
+              pc,
+            ),
+            rewrite_expr_params(
+              br.1,
+              None,
+              scope,
+              tables,
+              ctes,
+              has_group_by,
+              pc,
+            ),
+          )
+        },
+      )
+      let el2 = else_.map(
+        fn(e) {
+          rewrite_expr_params(e, None, scope, tables, ctes, has_group_by, pc)
+        },
+      )
+      Case(operand=op2, branches=br2, else_=el2)
+    }
+    Func(name~, args~, distinct~) =>
+      Func(
+        name~,
+        args=args.map(
+          fn(a) {
+            rewrite_expr_params(a, None, scope, tables, ctes, has_group_by, pc)
+          },
+        ),
+        distinct~,
+      )
+    Cast(inner, ty_name) =>
+      Cast(
+        rewrite_expr_params(inner, None, scope, tables, ctes, has_group_by, pc),
+        ty_name,
+      )
+    Subquery(sub) => Subquery(rewrite_select_params(sub, tables, ctes, pc))
+    Exists(sub, negated~) =>
+      Exists(rewrite_select_params(sub, tables, ctes, pc), negated~)
+    Window(func~, partition_by~, order_by~) =>
+      Window(
+        func=rewrite_expr_params(
+          func,
+          None,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          pc,
+        ),
+        partition_by=partition_by.map(
+          fn(p) {
+            rewrite_expr_params(p, None, scope, tables, ctes, has_group_by, pc)
+          },
+        ),
+        order_by=order_by.map(
+          fn(o) {
+            {
+              ..o,
+              expr: rewrite_expr_params(
+                o.expr,
+                None,
+                scope,
+                tables,
+                ctes,
+                has_group_by,
+                pc,
+              ),
+            }
+          },
+        ),
+      )
+    _ => expr
+  }
+}
+
+///|
+fn rewrite_table_ref_params(
+  tref : @ast.TableRef,
+  tables : Map[String, TableSchema],
+  ctes : Map[String, Array[(String, @elab.Ty)]],
+  pc : ParamCollector,
+) -> @ast.TableRef {
+  match tref {
+    Table(..) => tref
+    Subquery(sub, alias_~) =>
+      Subquery(rewrite_select_params(sub, tables, ctes, pc), alias_~)
+    Joined(left~, kind~, right~, on~) => {
+      let l2 = rewrite_table_ref_params(left, tables, ctes, pc)
+      let r2 = rewrite_table_ref_params(right, tables, ctes, pc)
+      let scope = collect_scope(tref, tables, ctes, false).unwrap_or([])
+      let on2 = on.map(
+        fn(cond) {
+          rewrite_expr_params(cond, None, scope, tables, ctes, false, pc)
+        },
+      )
+      Joined(left=l2, kind~, right=r2, on=on2)
+    }
+  }
+}
+
+///|
+fn rewrite_select_params(
+  stmt : @ast.SelectStmt,
+  tables : Map[String, TableSchema],
+  outer_ctes : Map[String, Array[(String, @elab.Ty)]],
+  pc : ParamCollector,
+) -> @ast.SelectStmt {
+  let ctes : Map[String, Array[(String, @elab.Ty)]] = Map([])
+  for k, v in outer_ctes {
+    ctes[k] = v
+  }
+  let ctes2 : Array[@ast.Cte] = []
+  for cte in stmt.ctes {
+    let q2 = rewrite_select_params(cte.query, tables, ctes, pc)
+    if infer_select_cols(cte.query, tables, ctes) is Ok(cols) {
+      ctes[lower_ascii_str(cte.name)] = cols
+    }
+    ctes2.push({ ..cte, query: q2, })
+  }
+  let scope : Array[ScopeEntry] = match stmt.from {
+    Some(tref) => collect_scope(tref, tables, ctes, false).unwrap_or([])
+    None => []
+  }
+  let has_group_by = !stmt.group_by.is_empty()
+  let items2 = stmt.items.map(
+    fn(it) {
+      {
+        ..it,
+        expr: rewrite_expr_params(
+          it.expr,
+          None,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          pc,
+        ),
+      }
+    },
+  )
+  let from2 = stmt.from.map(
+    fn(tr) { rewrite_table_ref_params(tr, tables, ctes, pc) },
+  )
+  let where2 = stmt.where_.map(
+    fn(w) {
+      rewrite_expr_params(w, None, scope, tables, ctes, has_group_by, pc)
+    },
+  )
+  let group2 = stmt.group_by.map(
+    fn(g) {
+      rewrite_expr_params(g, None, scope, tables, ctes, has_group_by, pc)
+    },
+  )
+  let having2 = stmt.having.map(
+    fn(h) {
+      rewrite_expr_params(h, None, scope, tables, ctes, has_group_by, pc)
+    },
+  )
+  let set_ops2 = stmt.set_ops.map(
+    fn(pair) { (pair.0, rewrite_select_params(pair.1, tables, ctes, pc)) },
+  )
+  let order2 = stmt.order_by.map(
+    fn(o) {
+      {
+        ..o,
+        expr: rewrite_expr_params(
+          o.expr,
+          None,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          pc,
+        ),
+      }
+    },
+  )
+  let limit2 = stmt.limit.map(
+    fn(l) {
+      rewrite_expr_params(
+        l,
+        Some(@elab.Ty::Prim(Int64)),
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        pc,
+      )
+    },
+  )
+  let offset2 = stmt.offset.map(
+    fn(off) {
+      rewrite_expr_params(
+        off,
+        Some(@elab.Ty::Prim(Int64)),
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        pc,
+      )
+    },
+  )
+  {
+    ctes: ctes2,
+    distinct: stmt.distinct,
+    items: items2,
+    from: from2,
+    where_: where2,
+    group_by: group2,
+    having: having2,
+    order_by: order2,
+    limit: limit2,
+    offset: offset2,
+    set_ops: set_ops2,
+  }
+}
+
+///|
+/// Collects expected types for positional `$1`, `$2`, ... placeholders
+/// (0-based splice index -> `Ty`) directly from a parsed SQL statement AST.
+fn collect_expr_placeholder_tys(
+  expr : @ast.SqlExpr,
+  hint_ty : @elab.Ty?,
+  scope : Array[ScopeEntry],
+  tables : Map[String, TableSchema],
+  ctes : Map[String, Array[(String, @elab.Ty)]],
+  has_group_by : Bool,
+  out : Map[Int, @elab.Ty],
+) -> Unit {
+  match expr {
+    Placeholder(idx) =>
+      if idx >= 1 && hint_ty is Some(t) && !is_sql_value_ty(t) {
+        let splice_i = idx - 1
+        if !out.contains(splice_i) {
+          out[splice_i] = strip_opt_ty(t)
+        }
+      }
+    Unary(_, inner) =>
+      collect_expr_placeholder_tys(
+        inner,
+        hint_ty,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+    Binary(l, _, r) => {
+      let l_hint : @elab.Ty? = if r is Placeholder(_) {
+        match infer_expr_ty(l, scope, tables, ctes, has_group_by) {
+          Ok(t) => Some(t)
+          Err(_) => None
+        }
+      } else {
+        None
+      }
+      let r_hint : @elab.Ty? = if l is Placeholder(_) {
+        match infer_expr_ty(r, scope, tables, ctes, has_group_by) {
+          Ok(t) => Some(t)
+          Err(_) => None
+        }
+      } else {
+        None
+      }
+      collect_expr_placeholder_tys(
+        l,
+        r_hint,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+      collect_expr_placeholder_tys(
+        r,
+        l_hint,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+    }
+    IsNull(inner, ..) | Cast(inner, _) =>
+      collect_expr_placeholder_tys(
+        inner,
+        None,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+    InList(lhs, items, ..) => {
+      let lhs_ty : @elab.Ty? = match infer_expr_ty(
+        lhs,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+      ) {
+        Ok(t) => Some(t)
+        Err(_) => None
+      }
+      collect_expr_placeholder_tys(
+        lhs,
+        None,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+      for it in items {
+        collect_expr_placeholder_tys(
+          it,
+          lhs_ty,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          out,
+        )
+      }
+    }
+    InSubquery(lhs, sub, ..) => {
+      collect_expr_placeholder_tys(
+        lhs,
+        None,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+      collect_select_placeholder_tys(sub, tables, ctes, out)
+    }
+    Between(x, lo, hi, ..) => {
+      let x_ty : @elab.Ty? = match infer_expr_ty(
+        x,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+      ) {
+        Ok(t) => Some(t)
+        Err(_) => None
+      }
+      collect_expr_placeholder_tys(
+        x,
+        None,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+      collect_expr_placeholder_tys(
+        lo,
+        x_ty,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+      collect_expr_placeholder_tys(
+        hi,
+        x_ty,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+    }
+    Like(l, r, ..) => {
+      collect_expr_placeholder_tys(
+        l,
+        Some(@elab.Ty::Prim(String)),
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+      collect_expr_placeholder_tys(
+        r,
+        Some(@elab.Ty::Prim(String)),
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+    }
+    Case(operand~, branches~, else_~) => {
+      if operand is Some(o) {
+        collect_expr_placeholder_tys(
+          o,
+          None,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          out,
+        )
+      }
+      for br in branches {
+        collect_expr_placeholder_tys(
+          br.0,
+          None,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          out,
+        )
+        collect_expr_placeholder_tys(
+          br.1,
+          None,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          out,
+        )
+      }
+      if else_ is Some(e) {
+        collect_expr_placeholder_tys(
+          e,
+          None,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          out,
+        )
+      }
+    }
+    Func(args~, ..) =>
+      for a in args {
+        collect_expr_placeholder_tys(
+          a,
+          None,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          out,
+        )
+      }
+    Subquery(sub) | Exists(sub, ..) =>
+      collect_select_placeholder_tys(sub, tables, ctes, out)
+    Window(func~, partition_by~, order_by~) => {
+      collect_expr_placeholder_tys(
+        func,
+        None,
+        scope,
+        tables,
+        ctes,
+        has_group_by,
+        out,
+      )
+      for p in partition_by {
+        collect_expr_placeholder_tys(
+          p,
+          None,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          out,
+        )
+      }
+      for o in order_by {
+        collect_expr_placeholder_tys(
+          o.expr,
+          None,
+          scope,
+          tables,
+          ctes,
+          has_group_by,
+          out,
+        )
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn collect_select_placeholder_tys(
+  stmt : @ast.SelectStmt,
+  tables : Map[String, TableSchema],
+  outer_ctes : Map[String, Array[(String, @elab.Ty)]],
+  out : Map[Int, @elab.Ty],
+) -> Unit {
+  let ctes : Map[String, Array[(String, @elab.Ty)]] = Map([])
+  for k, v in outer_ctes {
+    ctes[k] = v
+  }
+  for cte in stmt.ctes {
+    collect_select_placeholder_tys(cte.query, tables, ctes, out)
+    if infer_select_cols(cte.query, tables, ctes) is Ok(cols) {
+      ctes[lower_ascii_str(cte.name)] = cols
+    }
+  }
+  let scope : Array[ScopeEntry] = match stmt.from {
+    Some(tref) => collect_scope(tref, tables, ctes, false).unwrap_or([])
+    None => []
+  }
+  let has_group_by = !stmt.group_by.is_empty()
+  for it in stmt.items {
+    collect_expr_placeholder_tys(
+      it.expr,
+      None,
+      scope,
+      tables,
+      ctes,
+      has_group_by,
+      out,
+    )
+  }
+  if stmt.where_ is Some(w) {
+    collect_expr_placeholder_tys(
+      w,
+      None,
+      scope,
+      tables,
+      ctes,
+      has_group_by,
+      out,
+    )
+  }
+  for g in stmt.group_by {
+    collect_expr_placeholder_tys(
+      g,
+      None,
+      scope,
+      tables,
+      ctes,
+      has_group_by,
+      out,
+    )
+  }
+  if stmt.having is Some(h) {
+    collect_expr_placeholder_tys(
+      h,
+      None,
+      scope,
+      tables,
+      ctes,
+      has_group_by,
+      out,
+    )
+  }
+  for pair in stmt.set_ops {
+    collect_select_placeholder_tys(pair.1, tables, ctes, out)
+  }
+  for o in stmt.order_by {
+    collect_expr_placeholder_tys(
+      o.expr,
+      None,
+      scope,
+      tables,
+      ctes,
+      has_group_by,
+      out,
+    )
+  }
+  if stmt.limit is Some(l) {
+    collect_expr_placeholder_tys(
+      l,
+      Some(@elab.Ty::Prim(Int64)),
+      scope,
+      tables,
+      ctes,
+      has_group_by,
+      out,
+    )
+  }
+  if stmt.offset is Some(off) {
+    collect_expr_placeholder_tys(
+      off,
+      Some(@elab.Ty::Prim(Int64)),
+      scope,
+      tables,
+      ctes,
+      has_group_by,
+      out,
+    )
+  }
+}
+
+///|
+fn infer_stmt_placeholder_tys(
+  stmt : @ast.Statement,
+  tables : Map[String, TableSchema],
+) -> Map[Int, @elab.Ty] {
+  let out : Map[Int, @elab.Ty] = Map([])
+  let empty_ctes : Map[String, Array[(String, @elab.Ty)]] = Map([])
+  match stmt {
+    Select(sel) => collect_select_placeholder_tys(sel, tables, empty_ctes, out)
+    Insert(ins) =>
+      if collect_scope(ins.table, tables, empty_ctes, false) is Ok(scope) {
+        for row in ins.values {
+          for i, expr in row {
+            let hint_ty : @elab.Ty? = if i < ins.columns.length() {
+              match find_col_in_scope(scope, None, ins.columns[i]) {
+                Ok(t) => Some(t)
+                Err(_) => None
+              }
+            } else {
+              None
+            }
+            collect_expr_placeholder_tys(
+              expr,
+              hint_ty,
+              scope,
+              tables,
+              empty_ctes,
+              false,
+              out,
+            )
+          }
+        }
+      }
+    Update(upd) =>
+      if collect_scope(upd.table, tables, empty_ctes, false) is Ok(scope) {
+        for pair in upd.assignments {
+          let (col, expr) = pair
+          let hint_ty : @elab.Ty? = match find_col_in_scope(scope, None, col) {
+            Ok(t) => Some(t)
+            Err(_) => None
+          }
+          collect_expr_placeholder_tys(
+            expr,
+            hint_ty,
+            scope,
+            tables,
+            empty_ctes,
+            false,
+            out,
+          )
+        }
+        if upd.where_ is Some(w) {
+          collect_expr_placeholder_tys(
+            w,
+            None,
+            scope,
+            tables,
+            empty_ctes,
+            false,
+            out,
+          )
+        }
+      }
+    Delete(del) =>
+      if collect_scope(del.table, tables, empty_ctes, false) is Ok(scope) {
+        if del.where_ is Some(w) {
+          collect_expr_placeholder_tys(
+            w,
+            None,
+            scope,
+            tables,
+            empty_ctes,
+            false,
+            out,
+          )
+        }
+      }
+  }
+  out
+}
+
+///|
+fn quote_sql_val_wrap(name : String, ty : @elab.Ty) -> @elab.Quote {
+  let name_id = @elab.Ident::raw(name)
+  if is_sql_value_ty(ty) {
+    return trim_quote(@graft.quote! { $name_id })
+  }
+  let variant : String? = match ty {
+    Prim(Int64) => Some("Int64")
+    Prim(UInt64) => Some("UInt64")
+    Prim(Double) => Some("Float64")
+    Prim(String) => Some("Text")
+    Prim(Bool) => Some("Bool")
+    Prim(Bytes) => Some("Bytes")
+    Prim(Int) => Some("Int32")
+    Named(tref, args) if args.is_empty() && tref.name == "Int32" =>
+      Some("Int32")
+    _ => None
+  }
+  match variant {
+    Some(v) => {
+      let sql_val = syl_sym("SqlValue")
+      let v_id = @elab.Ident::raw(v)
+      trim_quote(@graft.quote! { $sql_val::$v_id($name_id) })
+    }
+    None => {
+      let to_sql = syl_sym("ToSql")
+      trim_quote(@graft.quote! { $to_sql::to_sql($name_id) })
+    }
+  }
+}
+
+///|
+fn infer_returning_cols(
+  returning : Array[@ast.SelectItem],
+  scope : Array[ScopeEntry],
+  tables : Map[String, TableSchema],
+  ctes : Map[String, Array[(String, @elab.Ty)]],
+) -> Result[Array[(String, @elab.Ty)], String] {
+  let out : Array[(String, @elab.Ty)] = []
+  for idx, item in returning {
+    if item.expr is Star(table~) {
+      match table {
+        Some(t) => {
+          let tl = lower_ascii_str(t)
+          let mut matched = false
+          for entry in scope {
+            if lower_ascii_str(entry.alias_) == tl {
+              matched = true
+              for c in entry.cols {
+                out.push(
+                  (c.0, if entry.nullable { lift_opt_ty(c.1) } else { c.1 }),
+                )
+              }
+            }
+          }
+          if !matched {
+            return Err("sylquel: unknown table/alias '\{t}' in '\{t}.*'")
+          }
+        }
+        None =>
+          for entry in scope {
+            for c in entry.cols {
+              out.push(
+                (c.0, if entry.nullable { lift_opt_ty(c.1) } else { c.1 }),
+              )
+            }
+          }
+      }
+      continue
+    }
+    let col_ty = match infer_expr_ty(item.expr, scope, tables, ctes, false) {
+      Ok(t) => t
+      Err(e) => return Err(e)
+    }
+    let col_name = match projected_col_name(item) {
+      Some(n) => n
+      None => "col_\{idx}"
+    }
+    out.push((col_name, col_ty))
+  }
+  match check_unique_col_names(out) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+priv enum EmittedSql {
+  Single(@ast.Dialect, String)
+  Multi(pg~ : String, sqlite~ : String, mysql~ : String)
+}
+
+///|
+fn render_emitted_sql(stmt : @ast.Statement, pinned : @ast.Dialect?) -> (
+  EmittedSql,
+  String,
+) {
+  match pinned {
+    Some(d) => {
+      let raw = @ast.render_statement(stmt, d).sql
+      (Single(d, raw), raw)
+    }
+    None => {
+      let pg_raw = @ast.render_statement(stmt, Postgres).sql
+      let sq_raw = @ast.render_statement(stmt, Sqlite).sql
+      let my_raw = @ast.render_statement(stmt, Mysql).sql
+      (Multi(pg=pg_raw, sqlite=sq_raw, mysql=my_raw), pg_raw)
+    }
+  }
+}
+
+///|
+fn quote_param_sig_list(
+  unique_params : Array[(String, @elab.Ty)],
+  param_spans : Map[String, @elab.Span],
+  own_pkg : String,
+  with_db : Bool,
+) -> @elab.Quote {
+  let sigs : Array[@elab.Quote] = []
+  if with_db {
+    let executor = syl_sym("Executor")
+    sigs.push(trim_quote(@graft.quote! { db : &$executor }))
+  }
+  for p in unique_params {
+    let pname = p.0
+    let pid = @elab.Ident::raw(pname)
+    let pty_q = quote_ty(p.1, own_pkg)
+    let sig_q = match param_spans.get(pname) {
+      Some(sp) => {
+        let sp_name = @elab.Quote::spanned(
+          sp,
+          trim_quote(@graft.quote! { $pid }),
+          caps=@elab.SPAN_CAP_VERIFY,
+          exact=false,
+        )
+        trim_quote(@graft.quote! { $(sp_name)~ : $pty_q })
+      }
+      None => trim_quote(@graft.quote! { $pid~ : $pty_q })
+    }
+    sigs.push(sig_q)
+  }
+  trim_quote(@graft.quote! { $*(sigs, ", ") })
+}
+
+///|
+fn quote_bind_list(pc : ParamCollector) -> Array[@elab.Quote] {
+  pc.occurrences.map(
+    fn(pname) {
+      let pty = pc.inferred_tys.get(pname).unwrap_or(sql_value_ty())
+      quote_sql_val_wrap(pname, pty)
+    },
+  )
+}
+
+///|
+fn emit_const_dml_or_query(
+  qname : String,
+  emitted : EmittedSql,
+  item_pub : Bool,
+  pc : ParamCollector,
+  cols : Array[(String, @elab.Ty)]?,
+  param_spans : Map[String, @elab.Span],
+  col_spans : Map[String, @elab.Span],
+  own_pkg : String,
+  is_select_dsl : Bool,
+  span : @elab.Span,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let seen_params : Map[String, Bool] = Map([])
+  let unique_params : Array[(String, @elab.Ty)] = []
+  for p in pc.occurrences {
+    if !seen_params.contains(p) {
+      seen_params[p] = true
+      let pty = pc.inferred_tys.get(p).unwrap_or(sql_value_ty())
+      unique_params.push((p, pty))
+    }
+  }
+  let qname_id = @elab.Ident::raw(qname)
+  let const_meta = [
+    ("sylquel.kind", if is_select_dsl { "select" } else { "sql" }),
+  ]
+  let vis_fn = if item_pub {
+    @graft.quote! { pub }
+  } else {
+    @elab.Quote::empty()
+  }
+  let vis_row = if item_pub {
+    @graft.quote! { pub(all) }
+  } else {
+    @elab.Quote::empty()
+  }
+  let dialect_ty = syl_sym("Dialect")
+  let exec_err_ty = syl_sym("ExecError")
+  let query_ty = syl_sym("Query")
+  let from_cursor_ty = syl_sym("FromCursor")
+  let binds = quote_bind_list(pc)
+  let (sql_fn_item, detail_prefix) = match emitted {
+    Single(dialect, sql_raw) => {
+      let sql_lit = @elab.Lit::str(sql_raw)
+      let item = @graft.quote! {
+        $(vis_fn)fn $qname_id::sql() -> String {
+          $sql_lit
+        }
+      }
+      (item, dialect_label(dialect))
+    }
+    Multi(pg~, sqlite~, mysql~) => {
+      let pg_lit = @elab.Lit::str(pg)
+      let sq_lit = @elab.Lit::str(sqlite)
+      let my_lit = @elab.Lit::str(mysql)
+      let item = @graft.quote! {
+        $(vis_fn)fn $qname_id::sql(dialect~ : $dialect_ty = Postgres) -> String {
+          match dialect {
+            Postgres => $pg_lit
+            Sqlite => $sq_lit
+            Mysql => $my_lit
+          }
+        }
+      }
+      (item, "Multi-dialect")
+    }
+  }
+  let marker_item = @graft.quote! {
+    $(vis_row)struct $qname_id {}
+  }
+
+  match cols {
+    None => {
+      let exec_sigs = quote_param_sig_list(
+        unique_params,
+        param_spans,
+        own_pkg,
+        true,
+      )
+      let sql_expr = match emitted {
+        Single(_, sql_raw) => {
+          let sql_lit = @elab.Lit::str(sql_raw)
+          trim_quote(@graft.quote! { $sql_lit })
+        }
+        Multi(..) =>
+          trim_quote(@graft.quote! { $qname_id::sql(dialect=db.dialect()) })
+      }
+      let exec_item = @graft.quote! {
+        $(vis_fn)fn $qname_id::exec($exec_sigs) -> UInt64 raise $exec_err_ty {
+          db.exec_stmt({ sql: $sql_expr, params: [$*(binds, ", ")] })
+        }
+      }
+      let detail = "\{detail_prefix}, DML, \{unique_params.length()} param(s)"
+      @elab.DeclOut::items(
+        @elab.Quote::items([marker_item, sql_fn_item, exec_item]),
+        const_meta~,
+        detail~,
+        embedded_language="sql",
+      )
+    }
+    Some(ret_cols) => {
+      if check_unique_col_names(ret_cols) is Err(e) {
+        raise @elab.ElabFail::Failed(
+          mk_error_diag("sylquel schema error in '\{qname}': \{e}", span),
+        )
+      }
+      let row_name = "\{qname}Row"
+      let row_id = @elab.Ident::raw(row_name)
+      let row_fields = ret_cols.map(
+        fn(c) {
+          let cid = @elab.Ident::raw(c.0)
+          let col_name_q = match col_spans.get(c.0) {
+            Some(sp) =>
+              @elab.Quote::spanned(
+                sp,
+                trim_quote(@graft.quote! { $cid }),
+                caps=@elab.SPAN_CAP_VERIFY,
+                exact=false,
+              )
+            None => trim_quote(@graft.quote! { $cid })
+          }
+          let cty_q = quote_ty(c.1, own_pkg)
+          trim_quote(@graft.quote! { $col_name_q : $cty_q })
+        },
+      )
+      let row_item = @graft.quote! {
+        #derive(Eq, Debug)
+        $(vis_row)struct $row_id {
+          $*(row_fields, "\n  ")
+        }
+      }
+      let query_sigs = quote_param_sig_list(
+        unique_params,
+        param_spans,
+        own_pkg,
+        false,
+      )
+      let cursor_fields : Array[@elab.Quote] = []
+      for i, c in ret_cols {
+        let cid = @elab.Ident::raw(c.0)
+        let idx = @elab.Lit::int(i)
+        cursor_fields.push(
+          trim_quote(
+            @graft.quote! { $cid: $from_cursor_ty::from_cursor(cur, $idx) },
+          ),
+        )
+      }
+      let query_body = match emitted {
+        Single(_, sql_raw) => {
+          let sql_lit = @elab.Lit::str(sql_raw)
+          @graft.quote! {
+            $query_ty::from_cursor(
+              $sql_lit,
+              [$*(binds, ", ")],
+              cur => {
+                $row_id::{
+                  $*(cursor_fields, ",\n        "),
+                }
+              },
+            )
+          }
+        }
+        Multi(..) =>
+          @graft.quote! {
+            $query_ty::from_dialect_cursor(
+              d => $qname_id::sql(dialect=d),
+              [$*(binds, ", ")],
+              cur => {
+                $row_id::{
+                  $*(cursor_fields, ",\n        "),
+                }
+              },
+            )
+          }
+      }
+      let query_item = @graft.quote! {
+        $(vis_fn)fn $qname_id::query($query_sigs) -> $query_ty[$row_id] {
+          $query_body
+        }
+      }
+      let items : Array[@elab.Quote] = [
+        row_item,
+        marker_item,
+        sql_fn_item,
+        query_item,
+      ]
+      let fetch_sigs = quote_param_sig_list(
+        unique_params,
+        Map([]),
+        own_pkg,
+        true,
+      )
+      let forward_args = unique_params.map(
+        fn(p) {
+          let pid = @elab.Ident::raw(p.0)
+          trim_quote(@graft.quote! { $pid=$pid })
+        },
+      )
+      for mspec in [
+        ("all", "fetch_all", 0),
+        ("one", "fetch_one", 1),
+        ("opt", "fetch_opt", 2),
+      ] {
+        let method_id = @elab.Ident::raw(mspec.0)
+        let fetch_fn = syl_sym(mspec.1)
+        let ret_ty = if mspec.2 == 0 {
+          trim_quote(@graft.quote! { Array[$row_id] })
+        } else if mspec.2 == 1 {
+          trim_quote(@graft.quote! { $row_id })
+        } else {
+          trim_quote(@graft.quote! { $(row_id)? })
+        }
+        items.push(
+          @graft.quote! {
+            $(vis_fn)fn $qname_id::$method_id($fetch_sigs) -> $ret_ty raise $exec_err_ty {
+              $fetch_fn(db, $qname_id::query($*(forward_args, ", ")))
+            }
+          },
+        )
+      }
+      let detail = "\{detail_prefix}, \{ret_cols.length()} col(s), \{unique_params.length()} param(s)"
+      @elab.DeclOut::items(
+        @elab.Quote::items(items),
+        const_meta~,
+        detail~,
+        embedded_language="sql",
+      )
+    }
+  }
+}
+
+///|
+fn record_decl_lsp(
+  ctx : @elab.DeclCtx,
+  analysis : LspAnalysis,
+  sym_refs : Array[@elab.SymbolRef],
+) -> Unit {
+  for tok in analysis.tokens {
+    ctx.record_semtok(tok)
+  }
+  for h in analysis.hovers {
+    ctx.record_hover(h)
+  }
+  for r in sym_refs {
+    ctx.record_symref(r)
+  }
+}
+
+///|
+fn fail_const_query_with_partial_lsp(
+  ctx : @elab.DeclCtx,
+  msg : String,
+  parts : Array[@elab.TextPart],
+  args : Array[String],
+  is_select_dsl : Bool,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+  fallback_span : @elab.Span,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let aliases = collect_partial_aliases(
+    parts,
+    args,
+    is_select_dsl,
+    tables,
+    queries,
+  )
+  let analysis = if parts.is_empty() {
+    { tokens: [], hovers: [], param_spans: Map([]), col_spans: Map([]), }
+  } else if is_select_dsl {
+    analyze_select_dsl_lsp(parts[0], "", tables, queries, aliases, Map([]), [])
+  } else {
+    analyze_sql_parts_lsp(
+      parts,
+      tables,
+      aliases,
+      Map([]),
+      [],
+      None,
+      [],
+      queries~,
+    )
+  }
+  let sym_refs = collect_query_symbol_refs(
+    parts,
+    args,
+    is_select_dsl,
+    tables,
+    queries,
+    aliases,
+  )
+  record_decl_lsp(ctx, analysis, sym_refs)
+  raise @elab.ElabFail::Failed(locate_error_diag(msg, parts, fallback_span))
+}
+
+///|
+fn expand_const_query(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (macro_name, qname, item_pub, parts, arg_names, site_span) = match site {
+    ConstExpr(name~, const_name~, is_pub~, raw_body~, span~, ..) => {
+      let tp = @elab.TextPart::{
+        site_id: -1,
+        part_idx: 0,
+        text: raw_body,
+        span,
+      }
+      (name, const_name, is_pub, [tp], [], span)
+    }
+    ConstTag(name~, const_name~, is_pub~, parts~, splices~, span~, ..) => {
+      let arg_strs = splices.map(fn(s) { s.raw })
+      (name, const_name, is_pub, parts, arg_strs, span)
+    }
+    Attr(name~, span~, ..) | ItemMacro(name~, span~, ..) =>
+      raise @elab.ElabFail::Failed(
+        mk_error_diag(
+          "sylquel: '\{name}' is a query elaborator, not an item attribute",
+          span,
+        ),
+      )
+  }
+  if qname.is_empty() {
+    raise @elab.ElabFail::Failed(
+      mk_error_diag("sylquel: const query declaration missing name", site_span),
+    )
+  }
+  let is_select_dsl = macro_name == "select"
+  let tag_dialect : @ast.Dialect? = if is_select_dsl {
+    None
+  } else if is_sql_tag_name(macro_name) {
+    dialect_for_name(macro_name)
+  } else {
+    raise @elab.ElabFail::Failed(
+      mk_error_diag("sylquel: unsupported SQL tag '\{macro_name}'", site_span),
+    )
+  }
+  let qv = ctx.query()
+  let own_pkg = qv.pkg_name()
+  let decls = qv.pkg_decls()
+  let tables = build_table_schemas(decls, own_pkg~)
+  let queries = build_const_queries(decls, own_pkg~)
+  let sql_text = if is_select_dsl {
+    match translate_select_dsl_parts(parts, arg_names, queries, [qname], 0) {
+      Ok(s) => s
+      Err(e) =>
+        return fail_const_query_with_partial_lsp(
+          ctx,
+          e,
+          parts,
+          arg_names,
+          true,
+          tables,
+          queries,
+          site_span,
+        )
+    }
+  } else {
+    match expand_query_text(parts, arg_names, queries, [qname], 0) {
+      Ok(raw_sql) => raw_sql
+      Err(e) =>
+        return fail_const_query_with_partial_lsp(
+          ctx,
+          e,
+          parts,
+          arg_names,
+          false,
+          tables,
+          queries,
+          site_span,
+        )
+    }
+  }
+  let stmt = @ast.parse_statement(sql_text) catch {
+    e =>
+      return fail_const_query_with_partial_lsp(
+        ctx,
+        "sylquel SQL parse error in '\{qname}': \{e}",
+        parts,
+        arg_names,
+        is_select_dsl,
+        tables,
+        queries,
+        site_span,
+      )
+  }
+  @ast.verify_statement(stmt) catch {
+    e =>
+      return fail_const_query_with_partial_lsp(
+        ctx,
+        "sylquel SQL semantic error in '\{qname}': \{e}",
+        parts,
+        arg_names,
+        is_select_dsl,
+        tables,
+        queries,
+        site_span,
+      )
+  }
+  let empty_ctes : Map[String, Array[(String, @elab.Ty)]] = Map([])
+  let pc = ParamCollector::new()
+  let aliases = collect_stmt_aliases(stmt, tables)
+  bind_subquery_aliases(parts, arg_names, queries, aliases)
+  let (emitted, preview_sql, ret_cols) = match stmt {
+    Select(sel) => {
+      let cols = match infer_select_cols(sel, tables, empty_ctes) {
+        Ok(cs) => cs
+        Err(e) =>
+          return fail_const_query_with_partial_lsp(
+            ctx,
+            "sylquel schema error in '\{qname}': \{e}",
+            parts,
+            arg_names,
+            is_select_dsl,
+            tables,
+            queries,
+            site_span,
+          )
+      }
+      let rewritten_sel = rewrite_select_params(sel, tables, empty_ctes, pc)
+      let (em, prev) = render_emitted_sql(Select(rewritten_sel), tag_dialect)
+      (em, prev, Some(cols))
+    }
+    Insert(ins) => {
+      let scope = match collect_scope(ins.table, tables, empty_ctes, false) {
+        Ok(s) => s
+        Err(e) =>
+          return fail_const_query_with_partial_lsp(
+            ctx,
+            "sylquel schema error in '\{qname}': \{e}",
+            parts,
+            arg_names,
+            is_select_dsl,
+            tables,
+            queries,
+            site_span,
+          )
+      }
+      let values2 = ins.values.map(
+        fn(row) {
+          let row2 : Array[@ast.SqlExpr] = []
+          for i, expr in row {
+            let hint_ty : @elab.Ty? = if i < ins.columns.length() {
+              match find_col_in_scope(scope, None, ins.columns[i]) {
+                Ok(t) => Some(t)
+                Err(_) => None
+              }
+            } else {
+              None
+            }
+            row2.push(
+              rewrite_expr_params(
+                expr,
+                hint_ty,
+                scope,
+                tables,
+                empty_ctes,
+                false,
+                pc,
+              ),
+            )
+          }
+          row2
+        },
+      )
+      let rcols : Array[(String, @elab.Ty)]? = if ins.returning.is_empty() {
+        None
+      } else {
+        match infer_returning_cols(ins.returning, scope, tables, empty_ctes) {
+          Ok(cs) => Some(cs)
+          Err(e) =>
+            return fail_const_query_with_partial_lsp(
+              ctx,
+              "sylquel schema error in '\{qname}': \{e}",
+              parts,
+              arg_names,
+              is_select_dsl,
+              tables,
+              queries,
+              site_span,
+            )
+        }
+      }
+      let ret2 = ins.returning.map(
+        fn(it) {
+          {
+            ..it,
+            expr: rewrite_expr_params(
+              it.expr,
+              None,
+              scope,
+              tables,
+              empty_ctes,
+              false,
+              pc,
+            ),
+          }
+        },
+      )
+      let rewritten : @ast.InsertStmt = {
+        table: ins.table,
+        columns: ins.columns,
+        values: values2,
+        returning: ret2,
+      }
+      let (em, prev) = render_emitted_sql(Insert(rewritten), tag_dialect)
+      (em, prev, rcols)
+    }
+    Update(upd) => {
+      let scope = match collect_scope(upd.table, tables, empty_ctes, false) {
+        Ok(s) => s
+        Err(e) =>
+          return fail_const_query_with_partial_lsp(
+            ctx,
+            "sylquel schema error in '\{qname}': \{e}",
+            parts,
+            arg_names,
+            is_select_dsl,
+            tables,
+            queries,
+            site_span,
+          )
+      }
+      let assigns2 = upd.assignments.map(
+        fn(pair) {
+          let (col, expr) = pair
+          let hint_ty : @elab.Ty? = match find_col_in_scope(scope, None, col) {
+            Ok(t) => Some(t)
+            Err(_) => None
+          }
+          (
+            col,
+            rewrite_expr_params(
+              expr,
+              hint_ty,
+              scope,
+              tables,
+              empty_ctes,
+              false,
+              pc,
+            ),
+          )
+        },
+      )
+      let where2 = upd.where_.map(
+        fn(w) {
+          rewrite_expr_params(w, None, scope, tables, empty_ctes, false, pc)
+        },
+      )
+      let rcols : Array[(String, @elab.Ty)]? = if upd.returning.is_empty() {
+        None
+      } else {
+        match infer_returning_cols(upd.returning, scope, tables, empty_ctes) {
+          Ok(cs) => Some(cs)
+          Err(e) =>
+            return fail_const_query_with_partial_lsp(
+              ctx,
+              "sylquel schema error in '\{qname}': \{e}",
+              parts,
+              arg_names,
+              is_select_dsl,
+              tables,
+              queries,
+              site_span,
+            )
+        }
+      }
+      let ret2 = upd.returning.map(
+        fn(it) {
+          {
+            ..it,
+            expr: rewrite_expr_params(
+              it.expr,
+              None,
+              scope,
+              tables,
+              empty_ctes,
+              false,
+              pc,
+            ),
+          }
+        },
+      )
+      let rewritten : @ast.UpdateStmt = {
+        table: upd.table,
+        assignments: assigns2,
+        where_: where2,
+        returning: ret2,
+      }
+      let (em, prev) = render_emitted_sql(Update(rewritten), tag_dialect)
+      (em, prev, rcols)
+    }
+    Delete(del) => {
+      let scope = match collect_scope(del.table, tables, empty_ctes, false) {
+        Ok(s) => s
+        Err(e) =>
+          return fail_const_query_with_partial_lsp(
+            ctx,
+            "sylquel schema error in '\{qname}': \{e}",
+            parts,
+            arg_names,
+            is_select_dsl,
+            tables,
+            queries,
+            site_span,
+          )
+      }
+      let where2 = del.where_.map(
+        fn(w) {
+          rewrite_expr_params(w, None, scope, tables, empty_ctes, false, pc)
+        },
+      )
+      let rcols : Array[(String, @elab.Ty)]? = if del.returning.is_empty() {
+        None
+      } else {
+        match infer_returning_cols(del.returning, scope, tables, empty_ctes) {
+          Ok(cs) => Some(cs)
+          Err(e) =>
+            return fail_const_query_with_partial_lsp(
+              ctx,
+              "sylquel schema error in '\{qname}': \{e}",
+              parts,
+              arg_names,
+              is_select_dsl,
+              tables,
+              queries,
+              site_span,
+            )
+        }
+      }
+      let ret2 = del.returning.map(
+        fn(it) {
+          {
+            ..it,
+            expr: rewrite_expr_params(
+              it.expr,
+              None,
+              scope,
+              tables,
+              empty_ctes,
+              false,
+              pc,
+            ),
+          }
+        },
+      )
+      let rewritten : @ast.DeleteStmt = {
+        table: del.table,
+        where_: where2,
+        returning: ret2,
+      }
+      let (em, prev) = render_emitted_sql(Delete(rewritten), tag_dialect)
+      (em, prev, rcols)
+    }
+  }
+
+  let analysis = if is_select_dsl && !parts.is_empty() {
+    analyze_select_dsl_lsp(
+      parts[0],
+      preview_sql,
+      tables,
+      queries,
+      aliases,
+      pc.inferred_tys,
+      ret_cols.unwrap_or([]),
+    )
+  } else {
+    analyze_sql_parts_lsp(
+      parts,
+      tables,
+      aliases,
+      pc.inferred_tys,
+      [],
+      None,
+      ret_cols.unwrap_or([]),
+      queries~,
+    )
+  }
+  let sym_refs = collect_query_symbol_refs(
+    parts,
+    arg_names,
+    is_select_dsl,
+    tables,
+    queries,
+    aliases,
+  )
+  let out = emit_const_dml_or_query(
+    qname,
+    emitted,
+    item_pub,
+    pc,
+    ret_cols,
+    analysis.param_spans,
+    analysis.col_spans,
+    own_pkg,
+    is_select_dsl,
+    site_span,
+  )
+  record_decl_lsp(ctx, analysis, sym_refs)
+  out
+}

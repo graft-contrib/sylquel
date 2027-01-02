@@ -1,0 +1,533 @@
+///|
+/// Internal positional cursor index box for decoding both single `NamedTuple`
+/// rows and multi-table joined `Tuple`s of `NamedTuple`s left-to-right.
+#doc(hidden)
+pub struct CursorPos {
+  mut idx : Int
+}
+
+///|
+#doc(hidden)
+pub fn new_cursor_pos(start : Int) -> CursorPos {
+  { idx: start, }
+}
+
+///|
+#doc(hidden)
+pub fn[V : @exec.FromCursor] cursor_next(
+  cur : &@exec.RowCursor,
+  pos : CursorPos,
+) -> V raise @exec.DecodeError {
+  let i = pos.idx
+  pos.idx = i + 1
+  @exec.cursor_decode(cur, i)
+}
+
+///|
+/// Internal helper attaching a cursor decoder targeting an output type `Out`.
+#doc(hidden)
+pub fn[S, Out] row_query_map_cursor(
+  q : RowQuery[S],
+  decode : (&@exec.RowCursor) -> Out raise @exec.DecodeError,
+) -> @exec.Query[Out] {
+  @exec.Query::with_cursor_decoder(Select(q.to_select()), decode)
+}
+
+///|
+/// Internal helper executing a cursor-backed query and fetching all rows.
+#doc(hidden)
+pub fn[Out] exec_fetch_all(
+  db : &@exec.Executor,
+  q : @exec.Query[Out],
+) -> Array[Out] raise @exec.ExecError {
+  @exec.fetch_all(db, q)
+}
+
+///|
+/// Internal helper executing a cursor-backed query and fetching exactly one row.
+#doc(hidden)
+pub fn[Out] exec_fetch_one(
+  db : &@exec.Executor,
+  q : @exec.Query[Out],
+) -> Out raise @exec.ExecError {
+  @exec.fetch_one(db, q)
+}
+
+///|
+/// Internal helper executing a cursor-backed query and fetching zero or one row.
+#doc(hidden)
+pub fn[Out] exec_fetch_opt(
+  db : &@exec.Executor,
+  q : @exec.Query[Out],
+) -> Out? raise @exec.ExecError {
+  @exec.fetch_opt(db, q)
+}
+
+///|
+/// Internal accumulator for monomorphized `insert_row`/`insert_struct`.
+#doc(hidden)
+struct InsertBuf {
+  cols : Array[String]
+  vals : Array[@ast.SqlExpr]
+}
+
+///|
+#doc(hidden)
+pub fn new_insert_buf() -> InsertBuf {
+  { cols: [], vals: [], }
+}
+
+///|
+#doc(hidden)
+pub fn[T : @exec.ToSql] InsertBuf::push(
+  self : InsertBuf,
+  col : String,
+  v : T,
+) -> Unit {
+  self.cols.push(col)
+  self.vals.push(@ast.Param(v.to_sql()))
+}
+
+///|
+#doc(hidden)
+pub fn InsertBuf::build(self : InsertBuf, table : String) -> @dsl.InsertQuery {
+  @dsl.InsertQuery::from_row_parts(table, self.cols, self.vals)
+}
+
+///|
+/// Internal accumulator for monomorphized `update_row_patch`/`update_patch`.
+#doc(hidden)
+struct PatchBuf {
+  assignments : Array[(String, @ast.SqlExpr)]
+}
+
+///|
+#doc(hidden)
+pub fn new_patch_buf() -> PatchBuf {
+  { assignments: [], }
+}
+
+///|
+#doc(hidden)
+pub fn[T : @exec.ToSql] PatchBuf::push_opt(
+  self : PatchBuf,
+  col : String,
+  v : T?,
+) -> Unit {
+  if v is Some(x) {
+    self.assignments.push((col, @ast.Param(x.to_sql())))
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[K] PatchBuf::build_where(
+  self : PatchBuf,
+  table : String,
+  cond : Expr[Bool, K],
+) -> @dsl.UpdateQuery {
+  @dsl.UpdateQuery::from_parts(table, self.assignments, Some(cond.ast))
+}
+
+///|
+#doc(hidden)
+pub fn[V] dml_table_col(name : String, _ty : V?) -> Expr[V, @dsl.Col] {
+  expr_from_ast(@ast.Column(table=None, name~), @dsl.Col::{ })
+}
+
+///|
+#doc(hidden)
+pub fn[K] dml_delete_where(
+  table : String,
+  cond : Expr[Bool, K],
+) -> @dsl.DeleteQuery {
+  @dsl.delete_from(table).filter(@dsl.Expr::from_ast(cond.ast, @dsl.Col::{ }))
+}
+
+///|
+fn[R : NamedTuple] decode_row_pos(
+  cur : &@exec.RowCursor,
+  pos : CursorPos,
+) -> R raise @exec.DecodeError {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let val : V = cursor_next(cur, pos)
+      @tuple.cons_named[K](val, decode_row_pos[Rest](cur, pos))
+    }
+  }
+}
+
+///|
+fn[S] decode_scope_pos(
+  cur : &@exec.RowCursor,
+  pos : CursorPos,
+) -> S raise @exec.DecodeError {
+  #inline match S {
+    R : NamedTuple => decode_row_pos[R](cur, pos)
+    () => ()
+    (H, ..Rest) => {
+      let head : H = decode_scope_pos[H](cur, pos)
+      @tuple.cons_head(head, decode_scope_pos[Rest](cur, pos))
+    }
+    _ => @graft.compile_error!("cannot decode non-row RowQuery schema")
+  }
+}
+
+///|
+/// Structurally decodes a `NamedTuple` row `R` directly from a zero-allocation
+/// `&@exec.RowCursor` starting at positional column `offset`.
+#graft.monomorph
+pub fn[R : NamedTuple] decode_cursor(
+  cur : &@exec.RowCursor,
+  offset : Int,
+) -> R raise @exec.DecodeError {
+  let pos = new_cursor_pos(offset)
+  decode_row_pos[R](cur, pos)
+}
+
+///|
+/// Structurally decodes an accessible record `struct` `T` directly from a
+/// zero-allocation `&@exec.RowCursor` via `@tuple.FromStruct[T]` with zero macros.
+#graft.monomorph
+pub fn[T] decode_struct_cursor(
+  cur : &@exec.RowCursor,
+) -> T raise @exec.DecodeError {
+  #inline match @tuple.FromStruct[T] {
+    R : NamedTuple => {
+      let pos = new_cursor_pos(0)
+      @tuple.to_struct(decode_row_pos[R](cur, pos))
+    }
+    _ =>
+      @graft.compile_error!(
+        "decode_struct_cursor requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Converts this `RowQuery[S]` (single row or joined tuple of rows) into a
+/// zero-allocation cursor-backed `@exec.Query[S]`.
+#graft.monomorph
+pub fn[S] RowQuery::to_cursor_query(self : RowQuery[S]) -> @exec.Query[S] {
+  row_query_map_cursor(
+    self,
+    fn(cur) {
+      let pos = new_cursor_pos(0)
+      decode_scope_pos[S](cur, pos)
+    },
+  )
+}
+
+///|
+/// Converts a `RowQuery[@tuple.FromStruct[T]]` into a zero-allocation cursor-backed
+/// `@exec.Query[T]` decoding directly into nominal record `struct` `T`.
+#graft.monomorph
+pub fn[T] RowQuery::to_struct_cursor_query(
+  self : RowQuery[@tuple.FromStruct[T]],
+) -> @exec.Query[T] {
+  #inline match @tuple.FromStruct[T] {
+    R : NamedTuple =>
+      row_query_map_cursor(
+        self,
+        fn(cur) {
+          let pos = new_cursor_pos(0)
+          @tuple.to_struct(decode_row_pos[R](cur, pos))
+        },
+      )
+    _ =>
+      @graft.compile_error!(
+        "to_struct_cursor_query requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Executes this `RowQuery[S]` directly against `&@exec.Executor` (or `@exec.Session`)
+/// via zero-allocation cursor decoding.
+#graft.monomorph
+pub fn[S] RowQuery::fetch_all(
+  self : RowQuery[S],
+  db : &@exec.Executor,
+) -> Array[S] raise @exec.ExecError {
+  exec_fetch_all(
+    db,
+    row_query_map_cursor(
+      self,
+      fn(cur) {
+        let pos = new_cursor_pos(0)
+        decode_scope_pos[S](cur, pos)
+      },
+    ),
+  )
+}
+
+///|
+/// Executes this `RowQuery[S]` and decodes exactly one row, raising `NotFound` or `TooManyRows`.
+#graft.monomorph
+pub fn[S] RowQuery::fetch_one(
+  self : RowQuery[S],
+  db : &@exec.Executor,
+) -> S raise @exec.ExecError {
+  exec_fetch_one(
+    db,
+    row_query_map_cursor(
+      self,
+      fn(cur) {
+        let pos = new_cursor_pos(0)
+        decode_scope_pos[S](cur, pos)
+      },
+    ),
+  )
+}
+
+///|
+/// Executes this `RowQuery[S]` and decodes zero or one row, raising `TooManyRows` on >1 rows.
+#graft.monomorph
+pub fn[S] RowQuery::fetch_opt(
+  self : RowQuery[S],
+  db : &@exec.Executor,
+) -> S? raise @exec.ExecError {
+  exec_fetch_opt(
+    db,
+    row_query_map_cursor(
+      self,
+      fn(cur) {
+        let pos = new_cursor_pos(0)
+        decode_scope_pos[S](cur, pos)
+      },
+    ),
+  )
+}
+
+///|
+/// Executes a `RowQuery[@tuple.FromStruct[T]]` and decodes all rows into nominal `struct` `T`.
+#graft.monomorph
+pub fn[T] RowQuery::fetch_structs(
+  self : RowQuery[@tuple.FromStruct[T]],
+  db : &@exec.Executor,
+) -> Array[T] raise @exec.ExecError {
+  #inline match @tuple.FromStruct[T] {
+    R : NamedTuple =>
+      exec_fetch_all(
+        db,
+        row_query_map_cursor(
+          self,
+          fn(cur) {
+            let pos = new_cursor_pos(0)
+            @tuple.to_struct(decode_row_pos[R](cur, pos))
+          },
+        ),
+      )
+    _ =>
+      @graft.compile_error!(
+        "fetch_structs requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Executes a `RowQuery[@tuple.FromStruct[T]]` and decodes exactly one row into nominal `struct` `T`.
+#graft.monomorph
+pub fn[T] RowQuery::fetch_struct_one(
+  self : RowQuery[@tuple.FromStruct[T]],
+  db : &@exec.Executor,
+) -> T raise @exec.ExecError {
+  #inline match @tuple.FromStruct[T] {
+    R : NamedTuple =>
+      exec_fetch_one(
+        db,
+        row_query_map_cursor(
+          self,
+          fn(cur) {
+            let pos = new_cursor_pos(0)
+            @tuple.to_struct(decode_row_pos[R](cur, pos))
+          },
+        ),
+      )
+    _ =>
+      @graft.compile_error!(
+        "fetch_struct_one requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Executes a `RowQuery[@tuple.FromStruct[T]]` and decodes zero or one row into nominal `struct` `T`.
+#graft.monomorph
+pub fn[T] RowQuery::fetch_struct_opt(
+  self : RowQuery[@tuple.FromStruct[T]],
+  db : &@exec.Executor,
+) -> T? raise @exec.ExecError {
+  #inline match @tuple.FromStruct[T] {
+    R : NamedTuple =>
+      exec_fetch_opt(
+        db,
+        row_query_map_cursor(
+          self,
+          fn(cur) {
+            let pos = new_cursor_pos(0)
+            @tuple.to_struct(decode_row_pos[R](cur, pos))
+          },
+        ),
+      )
+    _ =>
+      @graft.compile_error!(
+        "fetch_struct_opt requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+fn[R : NamedTuple] dml_cols_in() -> Cols[R] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) =>
+      @tuple.cons_named[K](
+        dml_table_col(@tuple.label_name[K](), (None : V?)),
+        dml_cols_in[Rest](),
+      )
+  }
+}
+
+///|
+fn[R : NamedTuple] collect_insert_fields(row : R, buf : InsertBuf) -> Unit {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      buf.push(@tuple.label_name[K](), v)
+      collect_insert_fields[Rest](rest, buf)
+    }
+  }
+}
+
+///|
+/// Builds a parameterized `@dsl.InsertQuery` from an anonymous `NamedTuple` row `R`.
+#graft.monomorph
+pub fn[R : NamedTuple] insert_row(table : String, row : R) -> @dsl.InsertQuery {
+  let buf = new_insert_buf()
+  collect_insert_fields[R](row, buf)
+  buf.build(table)
+}
+
+///|
+/// Builds a parameterized `@dsl.InsertQuery` from a nested `NamedTuple` row `R`,
+/// flattening nested `NamedTuple` value objects into separator-joined columns.
+#graft.monomorph
+pub fn[Sep : Label, R : NamedTuple] insert_flattened(
+  table : String,
+  row : R,
+) -> @dsl.InsertQuery {
+  insert_row[@tuple_ext.FlattenRow[R, Sep]](
+    table,
+    @tuple_ext.flatten_row[R, Sep](row),
+  )
+}
+
+///|
+/// Builds a parameterized `@dsl.InsertQuery` from an accessible record `struct` `T`.
+#graft.monomorph
+pub fn[T] insert_struct(table : String, val : T) -> @dsl.InsertQuery {
+  #inline match @tuple.FromStruct[T] {
+    R : NamedTuple => insert_row[R](table, @tuple.from_struct(val))
+    _ =>
+      @graft.compile_error!(
+        "insert_struct requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+fn[R : NamedTuple] collect_patch_assignments(
+  patch : RowPatch[R],
+  buf : PatchBuf,
+) -> Unit {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (opt_val, rest) = @tuple.split_head(patch)
+      buf.push_opt(@tuple.label_name[K](), opt_val)
+      collect_patch_assignments[Rest](rest, buf)
+    }
+  }
+}
+
+///|
+/// Builds a parameterized `@dsl.UpdateQuery` from an anonymous `RowPatch[R]`
+/// and a closure `WHERE` predicate `r => ...`, emitting `SET col = $i` ONLY for
+/// fields set to `Some(v)` and rejecting aggregates/windows at compile time.
+#graft.monomorph
+pub fn[R : NamedTuple, K] update_row_patch(
+  table : String,
+  patch : RowPatch[R],
+  where_ : (Cols[R]) -> Expr[Bool, K],
+) -> @dsl.UpdateQuery {
+  #inline match IsFilterable[K] {
+    true => {
+      let cond = where_(dml_cols_in[R]())
+      let buf = new_patch_buf()
+      collect_patch_assignments[R](patch, buf)
+      buf.build_where(table, cond)
+    }
+    _ =>
+      @graft.compile_error!(
+        "UPDATE WHERE predicate cannot contain aggregate or window expressions",
+      )
+  }
+}
+
+///|
+/// Builds a parameterized `@dsl.UpdateQuery` from a typed `Patch[T]` and
+/// a closure `WHERE` predicate `r => ...` for any accessible record `struct` `T`.
+#graft.monomorph
+pub fn[T, K] update_patch(
+  table : String,
+  patch : Patch[T],
+  where_ : (Cols[@tuple.FromStruct[T]]) -> Expr[Bool, K],
+) -> @dsl.UpdateQuery {
+  #inline match @tuple.FromStruct[T] {
+    R : NamedTuple => update_row_patch[R, K](table, patch, where_)
+    _ =>
+      @graft.compile_error!(
+        "update_patch requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Builds a parameterized `@dsl.DeleteQuery` from an anonymous row schema `R`
+/// and a closure `WHERE` predicate `r => ...`.
+#graft.monomorph
+pub fn[R : NamedTuple, K] delete_row_where(
+  table : String,
+  where_ : (Cols[R]) -> Expr[Bool, K],
+) -> @dsl.DeleteQuery {
+  #inline match IsFilterable[K] {
+    true => {
+      let cond = where_(dml_cols_in[R]())
+      dml_delete_where(table, cond)
+    }
+    _ =>
+      @graft.compile_error!(
+        "DELETE WHERE predicate cannot contain aggregate or window expressions",
+      )
+  }
+}
+
+///|
+/// Builds a parameterized `@dsl.DeleteQuery` for an accessible record `struct` `T`
+/// and a closure `WHERE` predicate `r => ...`.
+#graft.monomorph
+pub fn[T, K] delete_where(
+  table : String,
+  where_ : (Cols[@tuple.FromStruct[T]]) -> Expr[Bool, K],
+) -> @dsl.DeleteQuery {
+  #inline match @tuple.FromStruct[T] {
+    R : NamedTuple => delete_row_where[R, K](table, where_)
+    _ =>
+      @graft.compile_error!(
+        "delete_where requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}

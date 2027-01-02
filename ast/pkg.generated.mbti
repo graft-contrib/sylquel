@@ -1,0 +1,278 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/sylquel/ast"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn format_placeholder(Dialect, Int32) -> String
+
+pub fn is_aggregate_func(String) -> Bool
+
+pub fn lex_sql(String, include_comments? : Bool) -> Array[SqlTok] raise SqlParseError
+
+pub fn parse_expr(String) -> SqlExpr raise SqlParseError
+
+pub fn parse_select(String) -> SelectStmt raise SqlParseError
+
+pub fn parse_statement(String) -> Statement raise SqlParseError
+
+pub fn quote_ident(Dialect, String) -> String
+
+pub fn render_expr(SqlExpr, Dialect) -> RenderedSql
+
+pub fn render_select(SelectStmt, Dialect) -> RenderedSql
+
+pub fn render_statement(Statement, Dialect) -> RenderedSql
+
+pub fn verify_select(SelectStmt) -> Unit raise SqlSemanticError
+
+pub fn verify_statement(Statement) -> Unit raise SqlSemanticError
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub suberror SqlParseError {
+  SqlParseError(pos~ : Int32, message~ : String)
+}
+pub impl Show for SqlParseError
+
+#derive(Eq, @debug.Debug)
+pub suberror SqlSemanticError {
+  AggInWhere(func~ : String)
+  NestedAgg(outer~ : String, inner~ : String)
+  UngroupedColumn(col~ : String)
+  SubqueryCardinality(detail~ : String)
+  EmptySelect
+  EmptyUpdateSet
+  EmptyInsertValues
+  InsertArityMismatch(columns~ : Int32, values~ : Int32)
+}
+pub impl Show for SqlSemanticError
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum BinaryOp {
+  Eq
+  Ne
+  Lt
+  Le
+  Gt
+  Ge
+  And
+  Or
+  Add
+  Sub
+  Mul
+  Div
+  Mod
+  Concat
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Cte {
+  name : String
+  columns : Array[String]
+  query : SelectStmt
+  recursive : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DeleteStmt {
+  table : TableRef
+  where_ : SqlExpr?
+  returning : Array[SelectItem]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Dialect {
+  Postgres
+  Sqlite
+  Mysql
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct InsertStmt {
+  table : TableRef
+  columns : Array[String]
+  values : Array[Array[SqlExpr]]
+  returning : Array[SelectItem]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum JoinKind {
+  Inner
+  Left
+  Right
+  Full
+  Cross
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum NullsOrder {
+  NullsFirst
+  NullsLast
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum OrderDir {
+  Asc
+  Desc
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct OrderItem {
+  expr : SqlExpr
+  dir : OrderDir
+  nulls : NullsOrder?
+}
+pub fn OrderItem::new(SqlExpr, dir? : OrderDir, nulls? : NullsOrder) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RenderedSql {
+  sql : String
+  params : Array[SqlValue]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SelectItem {
+  expr : SqlExpr
+  alias_ : String?
+}
+pub fn SelectItem::new(SqlExpr, alias_? : String) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SelectStmt {
+  ctes : Array[Cte]
+  distinct : Bool
+  items : Array[SelectItem]
+  from : TableRef?
+  where_ : SqlExpr?
+  group_by : Array[SqlExpr]
+  having : SqlExpr?
+  order_by : Array[OrderItem]
+  limit : SqlExpr?
+  offset : SqlExpr?
+  set_ops : Array[(SetOp, SelectStmt)]
+}
+pub fn SelectStmt::new(Array[SelectItem], ctes? : Array[Cte], distinct? : Bool, from? : TableRef, where_? : SqlExpr, group_by? : Array[SqlExpr], having? : SqlExpr, order_by? : Array[OrderItem], limit? : SqlExpr, offset? : SqlExpr, set_ops? : Array[(SetOp, Self)]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SetOp {
+  Union
+  UnionAll
+  Intersect
+  Except
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SqlExpr {
+  Column(table~ : String?, name~ : String)
+  Param(SqlValue)
+  Placeholder(Int32)
+  NamedParam(String)
+  Literal(SqlValue)
+  Star(table~ : String?)
+  Unary(UnaryOp, SqlExpr)
+  Binary(SqlExpr, BinaryOp, SqlExpr)
+  IsNull(SqlExpr, negated~ : Bool)
+  InList(SqlExpr, Array[SqlExpr], negated~ : Bool)
+  InSubquery(SqlExpr, SelectStmt, negated~ : Bool)
+  Between(SqlExpr, SqlExpr, SqlExpr, negated~ : Bool)
+  Like(SqlExpr, SqlExpr, negated~ : Bool, case_insensitive~ : Bool)
+  Case(operand~ : SqlExpr?, branches~ : Array[(SqlExpr, SqlExpr)], else_~ : SqlExpr?)
+  Func(name~ : String, args~ : Array[SqlExpr], distinct~ : Bool)
+  Cast(SqlExpr, String)
+  Subquery(SelectStmt)
+  Exists(SelectStmt, negated~ : Bool)
+  Window(func~ : SqlExpr, partition_by~ : Array[SqlExpr], order_by~ : Array[OrderItem])
+  Raw(String)
+}
+
+type SqlLexer
+pub fn SqlLexer::new(String, include_comments? : Bool) -> Self
+pub fn SqlLexer::next(Self) -> SqlTok raise SqlParseError
+pub fn SqlLexer::pos(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SqlTok {
+  kind : SqlTokKind
+  start : Int32
+  end : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SqlTokKind {
+  Ident(String)
+  QuotedIdent(String)
+  Str(String)
+  IntLit(Int64)
+  FloatLit(Double)
+  Placeholder(Int32)
+  NamedParam(String)
+  Comment
+  LParen
+  RParen
+  Comma
+  Dot
+  Star
+  Plus
+  Minus
+  Slash
+  Percent
+  Eq
+  Ne
+  Lt
+  Le
+  Gt
+  Ge
+  Concat
+  Semi
+  Eof
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SqlValue {
+  Null
+  Bool(Bool)
+  Int32(Int32)
+  Int64(Int64)
+  UInt64(UInt64)
+  Float64(Double)
+  Text(String)
+  Bytes(Bytes)
+}
+pub fn SqlValue::type_name(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Statement {
+  Select(SelectStmt)
+  Insert(InsertStmt)
+  Update(UpdateStmt)
+  Delete(DeleteStmt)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TableRef {
+  Table(schema~ : String?, name~ : String, alias_~ : String?)
+  Subquery(SelectStmt, alias_~ : String)
+  Joined(left~ : TableRef, kind~ : JoinKind, right~ : TableRef, on~ : SqlExpr?)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum UnaryOp {
+  Neg
+  Not
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct UpdateStmt {
+  table : TableRef
+  assignments : Array[(String, SqlExpr)]
+  where_ : SqlExpr?
+  returning : Array[SelectItem]
+}
+
+// Type aliases
+
+// Traits

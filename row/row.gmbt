@@ -1,0 +1,1194 @@
+///|
+/// Typed column record mapping every field `K : V` of row schema `R` to
+/// `Expr[V, @dsl.Col]`.
+pub type Cols[R : NamedTuple] = @tuple.Map[R, Expr[_, @dsl.Col]]
+
+///|
+/// Aggregate-only column record mapping every field `K : V` of pre-group source
+/// table `R` to `AggCol[V]`.
+pub type AggCols[R : NamedTuple] = @tuple.Map[R, AggCol[_]]
+
+///|
+/// Normalizes any query schema `S` (single `NamedTuple` or flat `Tuple` of
+/// `NamedTuple`s) into a positional `Tuple` of table schemas.
+pub type AsScope[S] = match S {
+  R : NamedTuple => (R,)
+  T : Tuple => T
+  _ => CompileError["RowQuery schema must be a NamedTuple or Tuple of NamedTuples, got ", S]
+}
+
+///|
+/// Combines left and right query schemas into a flat positional `Tuple` of
+/// table schemas, preventing duplicate column-name collisions (e.g. `person.id`
+/// vs `sale.id`) across arbitrary N-way joins and self-joins.
+pub type JoinScope[L, R] = @tuple.Concat[AsScope[L], AsScope[R]]
+
+///|
+/// Maps query schema `S` into the positional closure argument tuple for
+/// `Fn[ScopeCols[S], Ret]`:
+/// - 1-table `R` -> `(Cols[R],)` (`r => ...`)
+/// - 2-table `(A, B)` -> `(Cols[A], Cols[B])` (`(a, b) => ...`)
+/// - N-table `(A, B, C, ...)` -> `(Cols[A], Cols[B], Cols[C], ...)`
+pub type ScopeCols[S] = match S {
+  R : NamedTuple => (Cols[R],)
+  () => ()
+  (H, ..Rest) => (Cols[H], ..ScopeCols[Rest])
+  _ => CompileError["invalid RowQuery scope: ", S]
+}
+
+///|
+/// Maps query schema `S` into aggregate-only closure arguments for grouped queries.
+pub type ScopeAggCols[S] = match S {
+  R : NamedTuple => (AggCols[R],)
+  () => ()
+  (H, ..Rest) => (AggCols[H], ..ScopeAggCols[Rest])
+  _ => CompileError["invalid grouped RowQuery scope: ", S]
+}
+
+///|
+/// Idempotently wraps `T` in `Option`, avoiding double-wrapped `Option[Option[U]]`
+/// (ideal for SQL `LEFT JOIN` projections and nullable aggregates).
+pub type Nullable[T] = match T {
+  Option[U] => Option[U]
+  Other => Option[Other]
+}
+
+///|
+/// Unwraps a single outer `Option` layer if present, leaving non-optional types
+/// unchanged.
+pub type UnwrapOption[T] = match T {
+  Option[U] => U
+  Other => Other
+}
+
+///|
+/// Partial-update patch type for an anonymous `NamedTuple` `R`: every field is
+/// wrapped in `Option[_]`.
+pub type RowPatch[R : NamedTuple] = @tuple.Map[R, Option[_]]
+
+///|
+/// Partial-update patch type for an accessible record `struct` `T`: every field
+/// of `@tuple.FromStruct[T]` is wrapped in `Option[_]`.
+pub type Patch[T] = match @tuple.FromStruct[T] {
+  R : NamedTuple => RowPatch[R]
+  Other => CompileError["Patch requires an accessible record struct, got ", Other]
+}
+
+///|
+/// Idempotently lifts every column of every table in `S` via `Nullable`
+/// for `LEFT JOIN`, `RIGHT JOIN`, and `FULL JOIN`.
+pub type NullableScope[S] = match S {
+  R : NamedTuple => @tuple.Map[R, Nullable]
+  () => ()
+  (H, ..Rest) => (@tuple.Map[H, Nullable], ..NullableScope[Rest])
+  _ => CompileError["invalid outer-join scope: ", S]
+}
+
+///|
+/// Closure arguments for `GroupedRowQuery::having` and `GroupedRowQuery::select`:
+/// - `group_all()` (`G = #()`) -> `ScopeAggCols[S]` (`r => ...` / `(p, s) => ...`)
+/// - `group_by(...)` (`G`) -> `(Cols[G], ..ScopeAggCols[S])` (`(g, p, s) => ...`)
+pub type GroupedArgs[S, G] = match G {
+  #() => ScopeAggCols[S]
+  _ => (Cols[G], ..ScopeAggCols[S])
+}
+
+///|
+/// Schema-typed SQL query tracking either a single `NamedTuple` row schema `R`
+/// (single table or post-`select`) or a flat `Tuple` of `NamedTuple`s
+/// `(R1, R2, ...)` (multi-table joined query).
+struct RowQuery[S] {
+  ctes : Array[@ast.Cte]
+  from : @ast.TableRef
+  distinct : Bool
+  tables : Array[Array[@ast.SelectItem]]
+  qualifiers : Array[String?]
+  where_ : @ast.SqlExpr?
+  group_by : Array[@ast.SqlExpr]
+  having : @ast.SqlExpr?
+  order_by : Array[@ast.OrderItem]
+  limit : @ast.SqlExpr?
+  offset : @ast.SqlExpr?
+  set_ops : Array[(@ast.SetOp, @ast.SelectStmt)]
+  _schema : S?
+}
+
+///|
+/// Internal projection accumulator for monomorphized `select` / `group_by`.
+#doc(hidden)
+struct SelectBuf {
+  items : Array[@ast.SelectItem]
+}
+
+///|
+#doc(hidden)
+pub fn new_select_buf() -> SelectBuf {
+  { items: [], }
+}
+
+///|
+fn push_select_ast(
+  buf : SelectBuf,
+  alias_ : String,
+  expr : @ast.SqlExpr,
+) -> Unit {
+  let item = match expr {
+    Column(name~, ..) =>
+      if name == alias_ {
+        @ast.SelectItem::new(expr)
+      } else {
+        @ast.SelectItem::new(expr, alias_~)
+      }
+    _ => @ast.SelectItem::new(expr, alias_~)
+  }
+  buf.items.push(item)
+}
+
+///|
+#doc(hidden)
+pub fn[T, K] SelectBuf::push_expr(
+  self : SelectBuf,
+  alias_ : String,
+  expr : Expr[T, K],
+) -> Unit {
+  push_select_ast(self, alias_, expr.ast)
+}
+
+///|
+#doc(hidden)
+pub fn[T, K] SelectBuf::push_dsl_expr(
+  self : SelectBuf,
+  alias_ : String,
+  expr : @dsl.Expr[T, K],
+) -> Unit {
+  push_select_ast(self, alias_, expr.to_ast())
+}
+
+///|
+#doc(hidden)
+pub fn[T] SelectBuf::push_tcol(
+  self : SelectBuf,
+  alias_ : String,
+  col : @dsl.TypedCol[T],
+) -> Unit {
+  push_select_ast(self, alias_, col.to_ast())
+}
+
+///|
+fn select_item_output_name(item : @ast.SelectItem) -> String {
+  match item.alias_ {
+    Some(al) => al
+    None =>
+      match item.expr {
+        Column(name~, ..) => name
+        _ => ""
+      }
+  }
+}
+
+///|
+fn select_items_for_names(
+  names : Array[String],
+  table_alias : String?,
+) -> Array[@ast.SelectItem] {
+  let out : Array[@ast.SelectItem] = []
+  for name in names {
+    out.push(@ast.SelectItem::new(@ast.Column(table=table_alias, name~)))
+  }
+  out
+}
+
+///|
+fn qualify_table_items(
+  tables : Array[Array[@ast.SelectItem]],
+  qualifiers : Array[String?],
+) -> Array[Array[@ast.SelectItem]] {
+  let out : Array[Array[@ast.SelectItem]] = []
+  for i = 0; i < tables.length(); i = i + 1 {
+    let qual = if i < qualifiers.length() { qualifiers[i] } else { None }
+    let items : Array[@ast.SelectItem] = []
+    for item in tables[i] {
+      let expr = match item.expr {
+        Column(table=None, name~) => @ast.Column(table=qual, name~)
+        other => other
+      }
+      items.push(
+        match item.alias_ {
+          Some(al) => @ast.SelectItem::new(expr, alias_=al)
+          None => @ast.SelectItem::new(expr)
+        },
+      )
+    }
+    out.push(items)
+  }
+  out
+}
+
+///|
+fn flatten_tables(
+  tables : Array[Array[@ast.SelectItem]],
+) -> Array[@ast.SelectItem] {
+  let out : Array[@ast.SelectItem] = []
+  for tbl in tables {
+    for item in tbl {
+      out.push(item)
+    }
+  }
+  out
+}
+
+///|
+fn concat_tables(
+  left : Array[Array[@ast.SelectItem]],
+  right : Array[Array[@ast.SelectItem]],
+) -> Array[Array[@ast.SelectItem]] {
+  let out : Array[Array[@ast.SelectItem]] = []
+  for tbl in left {
+    out.push(tbl)
+  }
+  for tbl in right {
+    out.push(tbl)
+  }
+  out
+}
+
+///|
+fn concat_qualifiers(
+  left : Array[String?],
+  right : Array[String?],
+) -> Array[String?] {
+  let out : Array[String?] = []
+  for q in left {
+    out.push(q)
+  }
+  for q in right {
+    out.push(q)
+  }
+  out
+}
+
+///|
+fn concat_ctes(
+  left : Array[@ast.Cte],
+  right : Array[@ast.Cte],
+) -> Array[@ast.Cte] {
+  let out : Array[@ast.Cte] = []
+  for c in left {
+    out.push(c)
+  }
+  for c in right {
+    out.push(c)
+  }
+  out
+}
+
+///|
+fn combine_where_opt(
+  left : @ast.SqlExpr?,
+  right : @ast.SqlExpr?,
+) -> @ast.SqlExpr? {
+  match (left, right) {
+    (Some(l), Some(r)) => Some(@ast.Binary(l, And, r))
+    (Some(l), None) => Some(l)
+    (None, Some(r)) => Some(r)
+    (None, None) => None
+  }
+}
+
+///|
+fn concat_exprs(
+  left : Array[@ast.SqlExpr],
+  right : Array[@ast.SqlExpr],
+) -> Array[@ast.SqlExpr] {
+  let out : Array[@ast.SqlExpr] = []
+  for e in left {
+    out.push(e)
+  }
+  for e in right {
+    out.push(e)
+  }
+  out
+}
+
+///|
+fn lookup_expr_in_items(items : Array[@ast.SelectItem], name : String) -> (
+  @ast.SqlExpr,
+  @ast.SqlExpr?,
+) {
+  for item in items {
+    if select_item_output_name(item) == name {
+      let order_ast = match item.alias_ {
+        Some(al) => Some(@ast.Column(table=None, name=al))
+        None => None
+      }
+      return (item.expr, order_ast)
+    }
+  }
+  (@ast.Column(table=None, name~), None)
+}
+
+///|
+fn join_kind_from_tag(tag : Int) -> @ast.JoinKind {
+  match tag {
+    0 => @ast.JoinKind::Inner
+    1 => @ast.JoinKind::Left
+    2 => @ast.JoinKind::Right
+    3 => @ast.JoinKind::Full
+    _ => @ast.JoinKind::Cross
+  }
+}
+
+///|
+/// Low-level constructor building a `RowQuery[R]` from validated column names.
+#doc(hidden)
+pub fn[R] row_query_from_columns(
+  table : String,
+  col_names : Array[String],
+  alias_ : String?,
+  _schema : R?,
+) -> RowQuery[R] {
+  let qual = match alias_ {
+    Some(al) => Some(al)
+    None => Some(table)
+  }
+  {
+    ctes: [],
+    from: @ast.Table(schema=None, name=table, alias_=alias_),
+    distinct: false,
+    tables: [select_items_for_names(col_names, alias_)],
+    qualifiers: [qual],
+    where_: None,
+    group_by: [],
+    having: None,
+    order_by: [],
+    limit: None,
+    offset: None,
+    set_ops: [],
+    _schema: None,
+  }
+}
+
+///|
+/// Low-level column lookup returning `Expr[V, @dsl.Col]` from table slot `table_idx`.
+#doc(hidden)
+pub fn[S, V] row_query_table_col(
+  q : RowQuery[S],
+  table_idx : Int,
+  name : String,
+  _ty : V?,
+) -> Expr[V, @dsl.Col] {
+  let items = if table_idx >= 0 && table_idx < q.tables.length() {
+    q.tables[table_idx]
+  } else {
+    []
+  }
+  let (ast, order_ast) = lookup_expr_in_items(items, name)
+  expr_from_ast(ast, @dsl.Col::{ }, order_ast?=order_ast)
+}
+
+///|
+/// Low-level helper concatenating qualified table scopes for evaluating `ON` / `EXISTS`.
+#doc(hidden)
+pub fn[L, R, Out] row_query_concat_tables(
+  left : RowQuery[L],
+  right : RowQuery[R],
+  _out : Out?,
+) -> RowQuery[Out] {
+  let l_tables = qualify_table_items(left.tables, left.qualifiers)
+  let r_tables = qualify_table_items(right.tables, right.qualifiers)
+  {
+    ctes: concat_ctes(left.ctes, right.ctes),
+    from: left.from,
+    distinct: left.distinct,
+    tables: concat_tables(l_tables, r_tables),
+    qualifiers: concat_qualifiers(left.qualifiers, right.qualifiers),
+    where_: left.where_,
+    group_by: left.group_by,
+    having: left.having,
+    order_by: left.order_by,
+    limit: left.limit,
+    offset: left.offset,
+    set_ops: [],
+    _schema: None,
+  }
+}
+
+///|
+/// Low-level join combiner preserving separate table slots so duplicate column
+/// names never collide across N-way joins or self-joins.
+#doc(hidden)
+pub fn[L, R, Out, K] row_query_join_with_on(
+  left : RowQuery[L],
+  right : RowQuery[R],
+  kind_tag : Int,
+  on : Expr[Bool, K],
+  _out : Out?,
+) -> RowQuery[Out] {
+  let l_tables = qualify_table_items(left.tables, left.qualifiers)
+  let r_tables = qualify_table_items(right.tables, right.qualifiers)
+  {
+    ctes: concat_ctes(left.ctes, right.ctes),
+    from: @ast.Joined(
+      left=left.from,
+      kind=join_kind_from_tag(kind_tag),
+      right=right.from,
+      on=Some(on.ast),
+    ),
+    distinct: left.distinct || right.distinct,
+    tables: concat_tables(l_tables, r_tables),
+    qualifiers: concat_qualifiers(left.qualifiers, right.qualifiers),
+    where_: combine_where_opt(left.where_, right.where_),
+    group_by: concat_exprs(left.group_by, right.group_by),
+    having: combine_where_opt(left.having, right.having),
+    order_by: left.order_by,
+    limit: left.limit,
+    offset: left.offset,
+    set_ops: [],
+    _schema: None,
+  }
+}
+
+///|
+/// Low-level `CROSS JOIN` combiner.
+#doc(hidden)
+pub fn[L, R, Out] row_query_cross_join(
+  left : RowQuery[L],
+  right : RowQuery[R],
+  _out : Out?,
+) -> RowQuery[Out] {
+  let l_tables = qualify_table_items(left.tables, left.qualifiers)
+  let r_tables = qualify_table_items(right.tables, right.qualifiers)
+  {
+    ctes: concat_ctes(left.ctes, right.ctes),
+    from: @ast.Joined(
+      left=left.from,
+      kind=@ast.JoinKind::Cross,
+      right=right.from,
+      on=None,
+    ),
+    distinct: left.distinct || right.distinct,
+    tables: concat_tables(l_tables, r_tables),
+    qualifiers: concat_qualifiers(left.qualifiers, right.qualifiers),
+    where_: combine_where_opt(left.where_, right.where_),
+    group_by: concat_exprs(left.group_by, right.group_by),
+    having: combine_where_opt(left.having, right.having),
+    order_by: left.order_by,
+    limit: left.limit,
+    offset: left.offset,
+    set_ops: [],
+    _schema: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[S, K] row_query_append_where(
+  q : RowQuery[S],
+  cond : Expr[Bool, K],
+) -> RowQuery[S] {
+  { ..q, where_: combine_where_opt(q.where_, Some(cond.ast)), }
+}
+
+///|
+#doc(hidden)
+pub fn[S] row_query_append_order(
+  q : RowQuery[S],
+  items : Array[@ast.OrderItem],
+) -> RowQuery[S] {
+  let next = q.order_by.copy()
+  for it in items {
+    next.push(it)
+  }
+  { ..q, order_by: next, }
+}
+
+///|
+#doc(hidden)
+pub fn[S, Out] row_query_apply_select(
+  q : RowQuery[S],
+  buf : SelectBuf,
+  _out : Out?,
+) -> RowQuery[Out] {
+  {
+    ctes: q.ctes,
+    from: q.from,
+    distinct: q.distinct,
+    tables: [buf.items],
+    qualifiers: [None],
+    where_: q.where_,
+    group_by: q.group_by,
+    having: q.having,
+    order_by: q.order_by,
+    limit: q.limit,
+    offset: q.offset,
+    set_ops: q.set_ops,
+    _schema: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[R] row_query_subquery(
+  q : RowQuery[R],
+  col_names : Array[String],
+  alias_ : String,
+) -> RowQuery[R] {
+  {
+    ctes: [],
+    from: @ast.Subquery(q.to_select(), alias_~),
+    distinct: false,
+    tables: [select_items_for_names(col_names, Some(alias_))],
+    qualifiers: [Some(alias_)],
+    where_: None,
+    group_by: [],
+    having: None,
+    order_by: [],
+    limit: None,
+    offset: None,
+    set_ops: [],
+    _schema: None,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[R, Out] row_query_attach_cte(
+  cte_q : RowQuery[R],
+  name : String,
+  res : RowQuery[Out],
+) -> RowQuery[Out] {
+  let next_ctes : Array[@ast.Cte] = [
+    { name, columns: [], query: cte_q.to_select(), recursive: false, },
+  ]
+  for c in res.ctes {
+    next_ctes.push(c)
+  }
+  { ..res, ctes: next_ctes, }
+}
+
+///|
+#doc(hidden)
+pub fn[S, Sub, K] row_query_append_exists(
+  q : RowQuery[S],
+  sub : RowQuery[Sub],
+  pred : Expr[Bool, K],
+  negated : Bool,
+) -> RowQuery[S] {
+  let sub_stmt = {
+    ..sub,
+    where_: combine_where_opt(sub.where_, Some(pred.ast)),
+  }.to_select()
+  let ex = @ast.Exists(sub_stmt, negated~)
+  { ..q, where_: combine_where_opt(q.where_, Some(ex)), }
+}
+
+///|
+#doc(hidden)
+pub fn[Sub, K] expr_exists_raw(
+  sub : RowQuery[Sub],
+  pred : Expr[Bool, K],
+  negated : Bool,
+) -> Expr[Bool, @dsl.Scalar] {
+  let sub_stmt = {
+    ..sub,
+    where_: combine_where_opt(sub.where_, Some(pred.ast)),
+  }.to_select()
+  expr_from_ast(@ast.Exists(sub_stmt, negated~), @dsl.Scalar::{ })
+}
+
+///|
+#doc(hidden)
+pub fn[S, T, K] row_query_to_subquery_many(
+  q : RowQuery[S],
+  proj : Expr[T, K],
+) -> @dsl.Subquery[T, @dsl.Many] {
+  let stmt = @ast.SelectStmt::new(
+    [@ast.SelectItem::new(proj.ast)],
+    ctes=q.ctes,
+    distinct=q.distinct,
+    from=q.from,
+    where_?=q.where_,
+    group_by=q.group_by,
+    having?=q.having,
+    order_by=q.order_by,
+    limit?=q.limit,
+    offset?=q.offset,
+    set_ops=q.set_ops,
+  )
+  @dsl.Subquery::from_stmt(stmt)
+}
+
+///|
+#doc(hidden)
+pub fn[S, T, K] row_query_to_scalar_expr(
+  q : RowQuery[S],
+  proj : Expr[T, K],
+) -> Expr[T, @dsl.Scalar] {
+  let limited = q.limit(1L)
+  let stmt = @ast.SelectStmt::new(
+    [@ast.SelectItem::new(proj.ast)],
+    ctes=limited.ctes,
+    distinct=limited.distinct,
+    from=limited.from,
+    where_?=limited.where_,
+    group_by=limited.group_by,
+    having?=limited.having,
+    order_by=limited.order_by,
+    limit?=limited.limit,
+    offset?=limited.offset,
+    set_ops=limited.set_ops,
+  )
+  expr_from_ast(@ast.Subquery(stmt), @dsl.Scalar::{ })
+}
+
+///|
+fn[S, CurR : NamedTuple] cols_at_table(
+  q : RowQuery[S],
+  table_idx : Int,
+) -> Cols[CurR] {
+  #inline match CurR {
+    #() => #()
+    #(K : V, ..Rest) =>
+      @tuple.cons_named[K](
+        row_query_table_col(q, table_idx, @tuple.label_name[K](), (None : V?)),
+        cols_at_table[S, Rest](q, table_idx),
+      )
+  }
+}
+
+///|
+fn[OrigS, CurS] scope_cols_at(
+  q : RowQuery[OrigS],
+  table_idx : Int,
+) -> ScopeCols[CurS] {
+  #inline match CurS {
+    R : NamedTuple => (cols_at_table[OrigS, R](q, table_idx),)
+    () => ()
+    (H, ..Rest) =>
+      @tuple.cons_head(
+        cols_at_table[OrigS, H](q, table_idx),
+        scope_cols_at[OrigS, Rest](q, table_idx + 1),
+      )
+    _ => @graft.compile_error!("invalid RowQuery scope")
+  }
+}
+
+///|
+fn[P : NamedTuple] collect_select_items(proj : P, buf : SelectBuf) -> Unit {
+  #inline match P {
+    #() => ()
+    #(K : Expr[V, Kind], ..Rest) => {
+      let (v, rest) = @tuple.split_head(proj)
+      buf.push_expr(@tuple.label_name[K](), v)
+      collect_select_items[Rest](rest, buf)
+    }
+    #(K : @dsl.Expr[V, Kind], ..Rest) => {
+      let (v, rest) = @tuple.split_head(proj)
+      buf.push_dsl_expr(@tuple.label_name[K](), v)
+      collect_select_items[Rest](rest, buf)
+    }
+    #(K : @dsl.TypedCol[V], ..Rest) => {
+      let (v, rest) = @tuple.split_head(proj)
+      buf.push_tcol(@tuple.label_name[K](), v)
+      collect_select_items[Rest](rest, buf)
+    }
+    _ =>
+      @graft.compile_error!(
+        "select/group_by projection fields must be sylquel expressions or columns",
+      )
+  }
+}
+
+///|
+/// Starts a schema-typed `RowQuery[R]` against `table` (optionally aliased as `alias_`).
+#graft.monomorph
+pub fn[R : NamedTuple] from_row(
+  table : String,
+  alias_? : String,
+) -> RowQuery[R] {
+  let col_names : Array[String] = []
+  collect_row_label_names[R](col_names)
+  row_query_from_columns(table, col_names, alias_, (None : R?))
+}
+
+///|
+/// Starts a schema-typed `RowQuery[@tuple.FromStruct[T]]` directly from an
+/// accessible record `struct` `T`.
+#graft.monomorph
+pub fn[T] from(
+  table : String,
+  alias_? : String,
+) -> RowQuery[@tuple.FromStruct[T]] {
+  #inline match @tuple.FromStruct[T] {
+    R : NamedTuple => from_row[R](table, alias_?)
+    _ =>
+      @graft.compile_error!(
+        "from requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Starts a schema-typed `RowQuery[@tuple_ext.FlattenRow[R, Sep]]` against `table`,
+/// flattening nested `NamedTuple` value objects into separator-joined SQL columns.
+#graft.monomorph
+pub fn[R : NamedTuple, Sep : Label] from_flattened(
+  table : String,
+  alias_? : String,
+) -> RowQuery[@tuple_ext.FlattenRow[R, Sep]] {
+  from_row[@tuple_ext.FlattenRow[R, Sep]](table, alias_?)
+}
+
+///|
+/// Wraps `q` as a derived-table subquery `FROM (SELECT ...) AS alias_`, preserving
+/// its exact projected row schema `R`.
+#graft.monomorph
+pub fn[R : NamedTuple] subquery(
+  q : RowQuery[R],
+  alias_ : String,
+) -> RowQuery[R] {
+  let col_names : Array[String] = []
+  collect_row_label_names[R](col_names)
+  row_query_subquery(q, col_names, alias_)
+}
+
+///|
+#doc(hidden)
+pub fn[S] row_query_qualify(q : RowQuery[S]) -> RowQuery[S] {
+  { ..q, tables: qualify_table_items(q.tables, q.qualifiers), }
+}
+
+///|
+/// Binds `cte_q` as a Common Table Expression `WITH name AS (SELECT ...)` and
+/// passes a typed `RowQuery[R]` table handle for `name` into `body`.
+#graft.monomorph
+pub fn[R : NamedTuple, Out] with_cte(
+  cte_q : RowQuery[R],
+  name : String,
+  body : (RowQuery[R]) -> RowQuery[Out],
+) -> RowQuery[Out] {
+  let col_names : Array[String] = []
+  collect_row_label_names[R](col_names)
+  let cte_ref = row_query_from_columns(name, col_names, None, (None : R?))
+  let res = body(cte_ref)
+  row_query_attach_cte(cte_q, name, res)
+}
+
+///|
+/// Fluent `INNER JOIN` keeping separate table scopes (`(p, s) => ...`),
+/// preventing duplicate column-name collisions (e.g. `person.id` vs `sale.id`).
+#graft.monomorph
+pub fn[L, R, K] RowQuery::inner_join(
+  self : RowQuery[L],
+  right : RowQuery[R],
+  on : Fn[ScopeCols[JoinScope[L, R]], Expr[Bool, K]],
+) -> RowQuery[JoinScope[L, R]] {
+  #inline match IsFilterable[K] {
+    true => {
+      let combined = row_query_concat_tables(
+        self,
+        right,
+        (None : JoinScope[L, R]?),
+      )
+      let on_expr = @tuple.call_tupled(
+        on,
+        scope_cols_at[JoinScope[L, R], JoinScope[L, R]](combined, 0),
+      )
+      row_query_join_with_on(self, right, 0, on_expr, (None : JoinScope[L, R]?))
+    }
+    _ =>
+      @graft.compile_error!(
+        "JOIN ON predicate cannot contain aggregate or window expressions",
+      )
+  }
+}
+
+///|
+/// Fluent `LEFT JOIN`: `right` columns are non-null inside `on` and automatically
+/// lifted via idempotent `NullableScope[R]` in the returned query.
+#graft.monomorph
+pub fn[L, R, K] RowQuery::left_join(
+  self : RowQuery[L],
+  right : RowQuery[R],
+  on : Fn[ScopeCols[JoinScope[L, R]], Expr[Bool, K]],
+) -> RowQuery[JoinScope[L, NullableScope[R]]] {
+  #inline match IsFilterable[K] {
+    true => {
+      let combined = row_query_concat_tables(
+        self,
+        right,
+        (None : JoinScope[L, R]?),
+      )
+      let on_expr = @tuple.call_tupled(
+        on,
+        scope_cols_at[JoinScope[L, R], JoinScope[L, R]](combined, 0),
+      )
+      row_query_join_with_on(
+        self,
+        right,
+        1,
+        on_expr,
+        (None : JoinScope[L, NullableScope[R]]?),
+      )
+    }
+    _ =>
+      @graft.compile_error!(
+        "JOIN ON predicate cannot contain aggregate or window expressions",
+      )
+  }
+}
+
+///|
+/// Fluent `RIGHT JOIN` lifting left-side tables via idempotent `NullableScope[L]`.
+#graft.monomorph
+pub fn[L, R, K] RowQuery::right_join(
+  self : RowQuery[L],
+  right : RowQuery[R],
+  on : Fn[ScopeCols[JoinScope[L, R]], Expr[Bool, K]],
+) -> RowQuery[JoinScope[NullableScope[L], R]] {
+  #inline match IsFilterable[K] {
+    true => {
+      let combined = row_query_concat_tables(
+        self,
+        right,
+        (None : JoinScope[L, R]?),
+      )
+      let on_expr = @tuple.call_tupled(
+        on,
+        scope_cols_at[JoinScope[L, R], JoinScope[L, R]](combined, 0),
+      )
+      row_query_join_with_on(
+        self,
+        right,
+        2,
+        on_expr,
+        (None : JoinScope[NullableScope[L], R]?),
+      )
+    }
+    _ =>
+      @graft.compile_error!(
+        "JOIN ON predicate cannot contain aggregate or window expressions",
+      )
+  }
+}
+
+///|
+/// Fluent `FULL JOIN` lifting both sides via idempotent `NullableScope`.
+#graft.monomorph
+pub fn[L, R, K] RowQuery::full_join(
+  self : RowQuery[L],
+  right : RowQuery[R],
+  on : Fn[ScopeCols[JoinScope[L, R]], Expr[Bool, K]],
+) -> RowQuery[JoinScope[NullableScope[L], NullableScope[R]]] {
+  #inline match IsFilterable[K] {
+    true => {
+      let combined = row_query_concat_tables(
+        self,
+        right,
+        (None : JoinScope[L, R]?),
+      )
+      let on_expr = @tuple.call_tupled(
+        on,
+        scope_cols_at[JoinScope[L, R], JoinScope[L, R]](combined, 0),
+      )
+      row_query_join_with_on(
+        self,
+        right,
+        3,
+        on_expr,
+        (None : JoinScope[NullableScope[L], NullableScope[R]]?),
+      )
+    }
+    _ =>
+      @graft.compile_error!(
+        "JOIN ON predicate cannot contain aggregate or window expressions",
+      )
+  }
+}
+
+///|
+/// Fluent `CROSS JOIN` combining table scopes without an `ON` clause.
+#graft.monomorph
+pub fn[L, R] RowQuery::cross_join(
+  self : RowQuery[L],
+  right : RowQuery[R],
+) -> RowQuery[JoinScope[L, R]] {
+  row_query_cross_join(self, right, (None : JoinScope[L, R]?))
+}
+
+///|
+/// Appends a compile-time kind-checked `WHERE` predicate (rejects `@dsl.Agg` and `@dsl.Win`).
+#graft.monomorph
+pub fn[S, K] RowQuery::filter(
+  self : RowQuery[S],
+  pred : Fn[ScopeCols[S], Expr[Bool, K]],
+) -> RowQuery[S] {
+  #inline match IsFilterable[K] {
+    true => {
+      let cond = @tuple.call_tupled(pred, scope_cols_at[S, S](self, 0))
+      row_query_append_where(self, cond)
+    }
+    _ =>
+      @graft.compile_error!(
+        "WHERE filter cannot contain aggregate or window expressions; use .having(...) after .group_by(...)",
+      )
+  }
+}
+
+///|
+/// Projects a new `NamedTuple` row schema `SelectRow[P]` from this query,
+/// rejecting aggregate expressions at compile time (call `.group_by` or `.group_all` first).
+#graft.monomorph
+pub fn[S, P : NamedTuple] RowQuery::select(
+  self : RowQuery[S],
+  f : Fn[ScopeCols[S], P],
+) -> RowQuery[SelectRow[P]] {
+  let proj = @tuple.call_tupled(f, scope_cols_at[S, S](self, 0))
+  let buf = new_select_buf()
+  collect_select_items[P](proj, buf)
+  row_query_apply_select(self, buf, (None : SelectRow[P]?))
+}
+
+///|
+/// Appends `ORDER BY` items using the current query scope (`r => [r.total.desc()]`
+/// or `(p, s) => [p.id.asc(), s.id.asc()]`).
+#graft.monomorph
+pub fn[S] RowQuery::order_by(
+  self : RowQuery[S],
+  f : Fn[ScopeCols[S], Array[@ast.OrderItem]],
+) -> RowQuery[S] {
+  let items = @tuple.call_tupled(f, scope_cols_at[S, S](self, 0))
+  row_query_append_order(self, items)
+}
+
+///|
+/// Appends a correlated `EXISTS (SELECT ... FROM sub WHERE pred)` predicate to `WHERE`.
+#graft.monomorph
+pub fn[S, Sub, K] RowQuery::where_exists(
+  self : RowQuery[S],
+  sub : RowQuery[Sub],
+  pred : Fn[ScopeCols[JoinScope[S, Sub]], Expr[Bool, K]],
+) -> RowQuery[S] {
+  #inline match IsFilterable[K] {
+    true => {
+      let combined = row_query_concat_tables(
+        self,
+        sub,
+        (None : JoinScope[S, Sub]?),
+      )
+      let cond = @tuple.call_tupled(
+        pred,
+        scope_cols_at[JoinScope[S, Sub], JoinScope[S, Sub]](combined, 0),
+      )
+      row_query_append_exists(self, sub, cond, false)
+    }
+    _ =>
+      @graft.compile_error!(
+        "EXISTS predicate cannot contain aggregate or window expressions",
+      )
+  }
+}
+
+///|
+/// Appends a correlated `NOT EXISTS (SELECT ... FROM sub WHERE pred)` predicate to `WHERE`.
+#graft.monomorph
+pub fn[S, Sub, K] RowQuery::where_not_exists(
+  self : RowQuery[S],
+  sub : RowQuery[Sub],
+  pred : Fn[ScopeCols[JoinScope[S, Sub]], Expr[Bool, K]],
+) -> RowQuery[S] {
+  #inline match IsFilterable[K] {
+    true => {
+      let combined = row_query_concat_tables(
+        self,
+        sub,
+        (None : JoinScope[S, Sub]?),
+      )
+      let cond = @tuple.call_tupled(
+        pred,
+        scope_cols_at[JoinScope[S, Sub], JoinScope[S, Sub]](combined, 0),
+      )
+      row_query_append_exists(self, sub, cond, true)
+    }
+    _ =>
+      @graft.compile_error!(
+        "NOT EXISTS predicate cannot contain aggregate or window expressions",
+      )
+  }
+}
+
+///|
+/// Standalone composable `EXISTS (SELECT ... FROM sub WHERE pred)` boolean expression
+/// usable inside `.filter(p => p.vip.eq(true).or(@row.exists(sales, s => s.person.eq(p.id))))`.
+#graft.monomorph
+pub fn[Sub, K] exists(
+  sub : RowQuery[Sub],
+  pred : Fn[ScopeCols[Sub], Expr[Bool, K]],
+) -> Expr[Bool, @dsl.Scalar] {
+  #inline match IsFilterable[K] {
+    true => {
+      let qsub = row_query_qualify(sub)
+      let cond = @tuple.call_tupled(pred, scope_cols_at[Sub, Sub](qsub, 0))
+      expr_exists_raw(qsub, cond, false)
+    }
+    _ =>
+      @graft.compile_error!(
+        "exists predicate cannot contain aggregate or window expressions",
+      )
+  }
+}
+
+///|
+/// Standalone composable `NOT EXISTS (...)` boolean expression.
+#graft.monomorph
+pub fn[Sub, K] not_exists(
+  sub : RowQuery[Sub],
+  pred : Fn[ScopeCols[Sub], Expr[Bool, K]],
+) -> Expr[Bool, @dsl.Scalar] {
+  #inline match IsFilterable[K] {
+    true => {
+      let qsub = row_query_qualify(sub)
+      let cond = @tuple.call_tupled(pred, scope_cols_at[Sub, Sub](qsub, 0))
+      expr_exists_raw(qsub, cond, true)
+    }
+    _ =>
+      @graft.compile_error!(
+        "not_exists predicate cannot contain aggregate or window expressions",
+      )
+  }
+}
+
+///|
+/// Projects a multi-row `@dsl.Subquery[T, @dsl.Many]` for `.in_subquery(...)`.
+#graft.monomorph
+pub fn[S, T, K] RowQuery::as_subquery(
+  self : RowQuery[S],
+  proj : Fn[ScopeCols[S], Expr[T, K]],
+) -> @dsl.Subquery[T, @dsl.Many] {
+  let e = @tuple.call_tupled(proj, scope_cols_at[S, S](self, 0))
+  row_query_to_subquery_many(self, e)
+}
+
+///|
+/// Projects a single-row (`LIMIT 1`) scalar subquery expression usable directly
+/// in `.eq(...)`, `.gt(...)`, `.select(...)`, etc.
+#graft.monomorph
+pub fn[S, T, K] RowQuery::as_scalar_subquery(
+  self : RowQuery[S],
+  proj : Fn[ScopeCols[S], Expr[T, K]],
+) -> Expr[T, @dsl.Scalar] {
+  let e = @tuple.call_tupled(proj, scope_cols_at[S, S](self, 0))
+  row_query_to_scalar_expr(self, e)
+}
+
+///|
+/// Enables `SELECT DISTINCT` on this `RowQuery`.
+pub fn[S] RowQuery::distinct(self : RowQuery[S]) -> RowQuery[S] {
+  { ..self, distinct: true, }
+}
+
+///|
+/// Sets `LIMIT count` on this `RowQuery`.
+pub fn[S] RowQuery::limit(self : RowQuery[S], count : Int64) -> RowQuery[S] {
+  { ..self, limit: Some(@ast.Param(Int64(count))), }
+}
+
+///|
+/// Sets `OFFSET count` on this `RowQuery`.
+pub fn[S] RowQuery::offset(self : RowQuery[S], count : Int64) -> RowQuery[S] {
+  { ..self, offset: Some(@ast.Param(Int64(count))), }
+}
+
+///|
+/// SQL `UNION` requiring identical projected schemas on both queries.
+pub fn[S] RowQuery::union(
+  self : RowQuery[S],
+  other : RowQuery[S],
+) -> RowQuery[S] {
+  let next = self.set_ops.copy()
+  next.push((@ast.SetOp::Union, other.to_select()))
+  { ..self, set_ops: next, }
+}
+
+///|
+/// SQL `UNION ALL` requiring identical projected schemas on both queries.
+pub fn[S] RowQuery::union_all(
+  self : RowQuery[S],
+  other : RowQuery[S],
+) -> RowQuery[S] {
+  let next = self.set_ops.copy()
+  next.push((@ast.SetOp::UnionAll, other.to_select()))
+  { ..self, set_ops: next, }
+}
+
+///|
+/// SQL `INTERSECT` requiring identical projected schemas on both queries.
+pub fn[S] RowQuery::intersect(
+  self : RowQuery[S],
+  other : RowQuery[S],
+) -> RowQuery[S] {
+  let next = self.set_ops.copy()
+  next.push((@ast.SetOp::Intersect, other.to_select()))
+  { ..self, set_ops: next, }
+}
+
+///|
+/// SQL `EXCEPT` requiring identical projected schemas on both queries.
+pub fn[S] RowQuery::except(
+  self : RowQuery[S],
+  other : RowQuery[S],
+) -> RowQuery[S] {
+  let next = self.set_ops.copy()
+  next.push((@ast.SetOp::Except, other.to_select()))
+  { ..self, set_ops: next, }
+}
+
+///|
+/// Wraps this `RowQuery[S]` into a zero-allocation cursor-backed `@exec.Query[S]`.
+pub fn[S] RowQuery::with_cursor_decoder(
+  self : RowQuery[S],
+  decode : (&@exec.RowCursor) -> S raise @exec.DecodeError,
+) -> @exec.Query[S] {
+  @exec.Query::with_cursor_decoder(Select(self.to_select()), decode)
+}
+
+///|
+/// Returns the ordered output column names currently projected by this `RowQuery`.
+pub fn[S] RowQuery::column_names(self : RowQuery[S]) -> Array[String] {
+  flatten_tables(self.tables).map(select_item_output_name)
+}
+
+///|
+/// Lowers this `RowQuery` into a `@ast.SelectStmt`.
+pub fn[S] RowQuery::to_select(self : RowQuery[S]) -> @ast.SelectStmt {
+  @ast.SelectStmt::new(
+    flatten_tables(self.tables),
+    ctes=self.ctes,
+    distinct=self.distinct,
+    from=self.from,
+    where_?=self.where_,
+    group_by=self.group_by,
+    having?=self.having,
+    order_by=self.order_by,
+    limit?=self.limit,
+    offset?=self.offset,
+    set_ops=self.set_ops,
+  )
+}
+
+///|
+/// Renders this `RowQuery` into dialect-specific parameterized SQL.
+pub fn[S] RowQuery::render(
+  self : RowQuery[S],
+  dialect : @ast.Dialect,
+) -> @ast.RenderedSql {
+  @ast.render_select(self.to_select(), dialect)
+}
+
+///|
+/// Runs `@ast.verify_select` semantic validation on this `RowQuery`.
+pub fn[S] RowQuery::verify(
+  self : RowQuery[S],
+) -> Unit raise @ast.SqlSemanticError {
+  @ast.verify_select(self.to_select())
+}

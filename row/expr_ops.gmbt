@@ -1,0 +1,1274 @@
+///|
+/// Unified SQL equality (`=`) accepting another `Expr`, `@dsl.Expr`, `@dsl.TypedCol`,
+/// or raw `ToSql` value (including cross-nullability `T` vs `T?`).
+#graft.monomorph
+pub fn[T, K1, Rhs] Expr::eq(
+  self : Expr[T, K1],
+  rhs : Rhs,
+) -> Expr[Bool, @dsl.Combined[K1, OperandKind[Rhs]]] {
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_expr(self, 0, rhs)
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_dsl(self, 0, rhs)
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_tcol(self, 0, rhs)
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      expr_cmp_val(self, 0, rhs)
+    }
+  }
+}
+
+///|
+/// Unified SQL inequality (`<>`).
+#graft.monomorph
+pub fn[T, K1, Rhs] Expr::ne(
+  self : Expr[T, K1],
+  rhs : Rhs,
+) -> Expr[Bool, @dsl.Combined[K1, OperandKind[Rhs]]] {
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_expr(self, 1, rhs)
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_dsl(self, 1, rhs)
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_tcol(self, 1, rhs)
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      expr_cmp_val(self, 1, rhs)
+    }
+  }
+}
+
+///|
+/// Unified SQL less-than (`<`).
+#graft.monomorph
+pub fn[T, K1, Rhs] Expr::lt(
+  self : Expr[T, K1],
+  rhs : Rhs,
+) -> Expr[Bool, @dsl.Combined[K1, OperandKind[Rhs]]] {
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_expr(self, 2, rhs)
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_dsl(self, 2, rhs)
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_tcol(self, 2, rhs)
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      expr_cmp_val(self, 2, rhs)
+    }
+  }
+}
+
+///|
+/// Unified SQL less-than-or-equal (`<=`).
+#graft.monomorph
+pub fn[T, K1, Rhs] Expr::le(
+  self : Expr[T, K1],
+  rhs : Rhs,
+) -> Expr[Bool, @dsl.Combined[K1, OperandKind[Rhs]]] {
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_expr(self, 3, rhs)
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_dsl(self, 3, rhs)
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_tcol(self, 3, rhs)
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      expr_cmp_val(self, 3, rhs)
+    }
+  }
+}
+
+///|
+/// Unified SQL greater-than (`>`).
+#graft.monomorph
+pub fn[T, K1, Rhs] Expr::gt(
+  self : Expr[T, K1],
+  rhs : Rhs,
+) -> Expr[Bool, @dsl.Combined[K1, OperandKind[Rhs]]] {
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_expr(self, 4, rhs)
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_dsl(self, 4, rhs)
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_tcol(self, 4, rhs)
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      expr_cmp_val(self, 4, rhs)
+    }
+  }
+}
+
+///|
+/// Unified SQL greater-than-or-equal (`>=`).
+#graft.monomorph
+pub fn[T, K1, Rhs] Expr::ge(
+  self : Expr[T, K1],
+  rhs : Rhs,
+) -> Expr[Bool, @dsl.Combined[K1, OperandKind[Rhs]]] {
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_expr(self, 5, rhs)
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_dsl(self, 5, rhs)
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_cmp_tcol(self, 5, rhs)
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      expr_cmp_val(self, 5, rhs)
+    }
+  }
+}
+
+///|
+/// SQL boolean conjunction (`AND`).
+#graft.monomorph
+pub fn[K1, Rhs] Expr::and_(
+  self : Expr[Bool, K1],
+  rhs : Rhs,
+) -> Expr[Bool, @dsl.Combined[K1, OperandKind[Rhs]]] {
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness((None : Bool?), (None : UnwrapOption[V]?))
+      expr_cmp_expr(self, 12, rhs)
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness((None : Bool?), (None : UnwrapOption[V]?))
+      expr_cmp_dsl(self, 12, rhs)
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness((None : Bool?), (None : UnwrapOption[V]?))
+      expr_cmp_tcol(self, 12, rhs)
+    }
+    _ => {
+      same_base_type_witness((None : Bool?), (None : UnwrapOption[Rhs]?))
+      expr_cmp_val(self, 12, rhs)
+    }
+  }
+}
+
+///|
+/// SQL boolean disjunction (`OR`).
+#graft.monomorph
+pub fn[K1, Rhs] Expr::or_(
+  self : Expr[Bool, K1],
+  rhs : Rhs,
+) -> Expr[Bool, @dsl.Combined[K1, OperandKind[Rhs]]] {
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness((None : Bool?), (None : UnwrapOption[V]?))
+      expr_cmp_expr(self, 13, rhs)
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness((None : Bool?), (None : UnwrapOption[V]?))
+      expr_cmp_dsl(self, 13, rhs)
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness((None : Bool?), (None : UnwrapOption[V]?))
+      expr_cmp_tcol(self, 13, rhs)
+    }
+    _ => {
+      same_base_type_witness((None : Bool?), (None : UnwrapOption[Rhs]?))
+      expr_cmp_val(self, 13, rhs)
+    }
+  }
+}
+
+///|
+/// SQL boolean negation (`NOT`).
+pub fn[K] Expr::not_(self : Expr[Bool, K]) -> Expr[Bool, K] {
+  {
+    ast: @ast.Unary(Not, self.ast),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// Unified numeric addition (`+`), gated by `T : SqlNum`.
+#graft.monomorph
+pub fn[T : SqlNum, K1, Rhs] Expr::add(
+  self : Expr[T, K1],
+  rhs : Rhs,
+) -> Expr[ArithOut[T, OperandVal[Rhs]], @dsl.Combined[K1, OperandKind[Rhs]]] {
+  sql_num_witness((None : T?))
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_expr(self, 6, rhs, (None : ArithOut[T, V]?))
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_dsl(self, 6, rhs, (None : ArithOut[T, V]?))
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_tcol(self, 6, rhs, (None : ArithOut[T, V]?))
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      expr_bin_val(self, 6, rhs, (None : ArithOut[T, Rhs]?))
+    }
+  }
+}
+
+///|
+/// Unified numeric subtraction (`-`), gated by `T : SqlNum`.
+#graft.monomorph
+pub fn[T : SqlNum, K1, Rhs] Expr::sub(
+  self : Expr[T, K1],
+  rhs : Rhs,
+) -> Expr[ArithOut[T, OperandVal[Rhs]], @dsl.Combined[K1, OperandKind[Rhs]]] {
+  sql_num_witness((None : T?))
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_expr(self, 7, rhs, (None : ArithOut[T, V]?))
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_dsl(self, 7, rhs, (None : ArithOut[T, V]?))
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_tcol(self, 7, rhs, (None : ArithOut[T, V]?))
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      expr_bin_val(self, 7, rhs, (None : ArithOut[T, Rhs]?))
+    }
+  }
+}
+
+///|
+/// Unified numeric multiplication (`*`), gated by `T : SqlNum`.
+#graft.monomorph
+pub fn[T : SqlNum, K1, Rhs] Expr::mul(
+  self : Expr[T, K1],
+  rhs : Rhs,
+) -> Expr[ArithOut[T, OperandVal[Rhs]], @dsl.Combined[K1, OperandKind[Rhs]]] {
+  sql_num_witness((None : T?))
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_expr(self, 8, rhs, (None : ArithOut[T, V]?))
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_dsl(self, 8, rhs, (None : ArithOut[T, V]?))
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_tcol(self, 8, rhs, (None : ArithOut[T, V]?))
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      expr_bin_val(self, 8, rhs, (None : ArithOut[T, Rhs]?))
+    }
+  }
+}
+
+///|
+/// Unified numeric division (`/`), gated by `T : SqlNum`.
+#graft.monomorph
+pub fn[T : SqlNum, K1, Rhs] Expr::div(
+  self : Expr[T, K1],
+  rhs : Rhs,
+) -> Expr[ArithOut[T, OperandVal[Rhs]], @dsl.Combined[K1, OperandKind[Rhs]]] {
+  sql_num_witness((None : T?))
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_expr(self, 9, rhs, (None : ArithOut[T, V]?))
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_dsl(self, 9, rhs, (None : ArithOut[T, V]?))
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_tcol(self, 9, rhs, (None : ArithOut[T, V]?))
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      expr_bin_val(self, 9, rhs, (None : ArithOut[T, Rhs]?))
+    }
+  }
+}
+
+///|
+/// Unified numeric modulo (`%`), gated by `T : SqlNum`.
+#graft.monomorph
+pub fn[T : SqlNum, K1, Rhs] Expr::mod(
+  self : Expr[T, K1],
+  rhs : Rhs,
+) -> Expr[ArithOut[T, OperandVal[Rhs]], @dsl.Combined[K1, OperandKind[Rhs]]] {
+  sql_num_witness((None : T?))
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_expr(self, 10, rhs, (None : ArithOut[T, V]?))
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_dsl(self, 10, rhs, (None : ArithOut[T, V]?))
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      expr_bin_tcol(self, 10, rhs, (None : ArithOut[T, V]?))
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      expr_bin_val(self, 10, rhs, (None : ArithOut[T, Rhs]?))
+    }
+  }
+}
+
+///|
+/// Native `+` operator for same-kind numeric SQL expressions.
+pub impl[T : SqlNum, K] Add for Expr[T, K] with add(self, other) {
+  sql_num_witness(self._ty)
+  {
+    ast: @ast.Binary(self.ast, Add, other.ast),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// Native `-` operator for same-kind numeric SQL expressions.
+pub impl[T : SqlNum, K] Sub for Expr[T, K] with sub(self, other) {
+  sql_num_witness(self._ty)
+  {
+    ast: @ast.Binary(self.ast, Sub, other.ast),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// Native `*` operator for same-kind numeric SQL expressions.
+pub impl[T : SqlNum, K] Mul for Expr[T, K] with mul(self, other) {
+  sql_num_witness(self._ty)
+  {
+    ast: @ast.Binary(self.ast, Mul, other.ast),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// Native `/` operator for same-kind numeric SQL expressions.
+pub impl[T : SqlNum, K] Div for Expr[T, K] with div(self, other) {
+  sql_num_witness(self._ty)
+  {
+    ast: @ast.Binary(self.ast, Div, other.ast),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// Native unary `-` operator for numeric SQL expressions.
+pub impl[T : SqlNum, K] Neg for Expr[T, K] with neg(self) {
+  sql_num_witness(self._ty)
+  {
+    ast: @ast.Unary(Neg, self.ast),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// SQL string concatenation (`||`).
+#graft.monomorph
+pub fn[K1, Rhs] Expr::concat(
+  self : Expr[String, K1],
+  rhs : Rhs,
+) -> Expr[ArithOut[String, OperandVal[Rhs]], @dsl.Combined[K1, OperandKind[Rhs]]] {
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness((None : String?), (None : UnwrapOption[V]?))
+      expr_bin_expr(self, 11, rhs, (None : ArithOut[String, V]?))
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness((None : String?), (None : UnwrapOption[V]?))
+      expr_bin_dsl(self, 11, rhs, (None : ArithOut[String, V]?))
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness((None : String?), (None : UnwrapOption[V]?))
+      expr_bin_tcol(self, 11, rhs, (None : ArithOut[String, V]?))
+    }
+    _ => {
+      same_base_type_witness((None : String?), (None : UnwrapOption[Rhs]?))
+      expr_bin_val(self, 11, rhs, (None : ArithOut[String, Rhs]?))
+    }
+  }
+}
+
+///|
+/// SQL `IS NULL`.
+pub fn[T, K] Expr::is_null(self : Expr[T, K]) -> Expr[Bool, K] {
+  {
+    ast: @ast.IsNull(self.ast, negated=false),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// SQL `IS NOT NULL`.
+pub fn[T, K] Expr::is_not_null(self : Expr[T, K]) -> Expr[Bool, K] {
+  {
+    ast: @ast.IsNull(self.ast, negated=true),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// Unified SQL `COALESCE(self, fallback)` lifting `Expr[T?, K1]` to non-null `Expr[T, ...]`.
+#graft.monomorph
+pub fn[T, K1, Rhs] Expr::coalesce(
+  self : Expr[T?, K1],
+  fallback : Rhs,
+) -> Expr[T, @dsl.Combined[K1, OperandKind[Rhs]]] {
+  #inline match Rhs {
+    Expr[V, K2] => {
+      same_base_type_witness((None : T?), (None : V?))
+      expr_coalesce_expr(self, fallback)
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness((None : T?), (None : V?))
+      expr_coalesce_dsl(self, fallback)
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness((None : T?), (None : V?))
+      expr_coalesce_tcol(self, fallback)
+    }
+    _ => {
+      same_base_type_witness((None : T?), (None : Rhs?))
+      expr_coalesce_val(self, fallback)
+    }
+  }
+}
+
+///|
+/// Unified SQL `BETWEEN lo AND hi` (or `NOT BETWEEN`).
+#graft.monomorph
+pub fn[T, K1, Lo, Hi] Expr::between(
+  self : Expr[T, K1],
+  lo : Lo,
+  hi : Hi,
+  negated~ : Bool = false,
+) -> Expr[Bool, @dsl.Combined[K1, @dsl.Combined[OperandKind[Lo], OperandKind[Hi]]]] {
+  let lo_ast = #inline match Lo {
+    Expr[V, _] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      lo.to_ast()
+    }
+    @dsl.Expr[V, _] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      lo.to_ast()
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      lo.to_ast()
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Lo]?),
+      )
+      sql_val_ast(lo)
+    }
+  }
+  let lo_kind : OperandKind[Lo] = #inline match Lo {
+    Expr[_, K2] => lo.kind()
+    @dsl.Expr[_, K2] => lo.kind()
+    @dsl.TypedCol[_] => col_kind()
+    _ => scalar_kind()
+  }
+  let hi_ast = #inline match Hi {
+    Expr[V, _] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      hi.to_ast()
+    }
+    @dsl.Expr[V, _] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      hi.to_ast()
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      hi.to_ast()
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Hi]?),
+      )
+      sql_val_ast(hi)
+    }
+  }
+  let hi_kind : OperandKind[Hi] = #inline match Hi {
+    Expr[_, K3] => hi.kind()
+    @dsl.Expr[_, K3] => hi.kind()
+    @dsl.TypedCol[_] => col_kind()
+    _ => scalar_kind()
+  }
+  expr_between_raw(self, lo_ast, lo_kind, hi_ast, hi_kind, negated)
+}
+
+///|
+/// SQL `IN (...)` (or `NOT IN (...)`).
+pub fn[T : @exec.ToSql, K] Expr::in_vals(
+  self : Expr[T, K],
+  vals : Array[T],
+  negated~ : Bool = false,
+) -> Expr[Bool, K] {
+  let params = vals.map(v => @ast.Param(v.to_sql()))
+  {
+    ast: @ast.InList(self.ast, params, negated~),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// SQL `NOT IN (...)`.
+pub fn[T : @exec.ToSql, K] Expr::not_in_vals(
+  self : Expr[T, K],
+  vals : Array[T],
+) -> Expr[Bool, K] {
+  self.in_vals(vals, negated=true)
+}
+
+///|
+/// SQL `IN (SELECT ...)` (or `NOT IN (SELECT ...)`).
+pub fn[T, K, Card] Expr::in_subquery(
+  self : Expr[T, K],
+  sub : @dsl.Subquery[T, Card],
+  negated~ : Bool = false,
+) -> Expr[Bool, K] {
+  {
+    ast: @ast.InSubquery(self.ast, sub.to_select(), negated~),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// SQL `NOT IN (SELECT ...)`.
+pub fn[T, K, Card] Expr::not_in_subquery(
+  self : Expr[T, K],
+  sub : @dsl.Subquery[T, Card],
+) -> Expr[Bool, K] {
+  self.in_subquery(sub, negated=true)
+}
+
+///|
+/// Case-sensitive SQL `LIKE` (or `NOT LIKE`).
+pub fn[K] Expr::like(
+  self : Expr[String, K],
+  pattern : String,
+  negated~ : Bool = false,
+) -> Expr[Bool, K] {
+  {
+    ast: @ast.Like(
+      self.ast,
+      @ast.Param(Text(pattern)),
+      negated~,
+      case_insensitive=false,
+    ),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// Case-sensitive SQL `NOT LIKE`.
+pub fn[K] Expr::not_like(
+  self : Expr[String, K],
+  pattern : String,
+) -> Expr[Bool, K] {
+  self.like(pattern, negated=true)
+}
+
+///|
+/// Case-insensitive SQL `ILIKE` (or `NOT ILIKE`).
+pub fn[K] Expr::ilike(
+  self : Expr[String, K],
+  pattern : String,
+  negated~ : Bool = false,
+) -> Expr[Bool, K] {
+  {
+    ast: @ast.Like(
+      self.ast,
+      @ast.Param(Text(pattern)),
+      negated~,
+      case_insensitive=true,
+    ),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// Case-insensitive SQL `NOT ILIKE`.
+pub fn[K] Expr::not_ilike(
+  self : Expr[String, K],
+  pattern : String,
+) -> Expr[Bool, K] {
+  self.ilike(pattern, negated=true)
+}
+
+///|
+/// `SUM(self)` aggregate (requires `T : SqlNum` and `K : @dsl.Filterable`).
+pub fn[T : SqlNum, K : @dsl.Filterable] Expr::sum(
+  self : Expr[T, K],
+) -> Expr[T, @dsl.Agg] {
+  sql_num_witness(self._ty)
+  ignore(self.kind.is_filterable())
+  expr_agg_fn(self, "SUM", false, (None : T?))
+}
+
+///|
+/// SQL-accurate nullable `SUM(self)` returning `Nullable[T]` (never double-wrapped).
+#graft.monomorph
+pub fn[T : SqlNum, K] Expr::sum_opt(
+  self : Expr[T, K],
+) -> Expr[Nullable[T], @dsl.Agg] {
+  sql_num_witness((None : T?))
+  #inline match IsFilterable[K] {
+    true => expr_agg_fn(self, "SUM", false, (None : Nullable[T]?))
+    _ => @graft.compile_error!("cannot nest aggregate or window inside SUM")
+  }
+}
+
+///|
+/// `AVG(self)` aggregate (requires `T : SqlNum` and `K : @dsl.Filterable`).
+pub fn[T : SqlNum, K : @dsl.Filterable] Expr::avg(
+  self : Expr[T, K],
+) -> Expr[Double, @dsl.Agg] {
+  sql_num_witness(self._ty)
+  ignore(self.kind.is_filterable())
+  expr_agg_fn(self, "AVG", false, (None : Double?))
+}
+
+///|
+/// SQL-accurate nullable `AVG(self)` returning `Double?`.
+pub fn[T : SqlNum, K : @dsl.Filterable] Expr::avg_opt(
+  self : Expr[T, K],
+) -> Expr[Double?, @dsl.Agg] {
+  sql_num_witness(self._ty)
+  ignore(self.kind.is_filterable())
+  expr_agg_fn(self, "AVG", false, (None : Option[Double?]))
+}
+
+///|
+/// `MIN(self)` aggregate.
+pub fn[T, K : @dsl.Filterable] Expr::min(
+  self : Expr[T, K],
+) -> Expr[T, @dsl.Agg] {
+  ignore(self.kind.is_filterable())
+  expr_agg_fn(self, "MIN", false, (None : T?))
+}
+
+///|
+/// SQL-accurate nullable `MIN(self)` returning `Nullable[T]`.
+#graft.monomorph
+pub fn[T, K] Expr::min_opt(self : Expr[T, K]) -> Expr[Nullable[T], @dsl.Agg] {
+  #inline match IsFilterable[K] {
+    true => expr_agg_fn(self, "MIN", false, (None : Nullable[T]?))
+    _ => @graft.compile_error!("cannot nest aggregate or window inside MIN")
+  }
+}
+
+///|
+/// `MAX(self)` aggregate.
+pub fn[T, K : @dsl.Filterable] Expr::max(
+  self : Expr[T, K],
+) -> Expr[T, @dsl.Agg] {
+  ignore(self.kind.is_filterable())
+  expr_agg_fn(self, "MAX", false, (None : T?))
+}
+
+///|
+/// SQL-accurate nullable `MAX(self)` returning `Nullable[T]`.
+#graft.monomorph
+pub fn[T, K] Expr::max_opt(self : Expr[T, K]) -> Expr[Nullable[T], @dsl.Agg] {
+  #inline match IsFilterable[K] {
+    true => expr_agg_fn(self, "MAX", false, (None : Nullable[T]?))
+    _ => @graft.compile_error!("cannot nest aggregate or window inside MAX")
+  }
+}
+
+///|
+/// `COUNT(self)` aggregate.
+pub fn[T, K : @dsl.Filterable] Expr::count(
+  self : Expr[T, K],
+) -> Expr[Int64, @dsl.Agg] {
+  ignore(self.kind.is_filterable())
+  expr_agg_fn(self, "COUNT", false, (None : Int64?))
+}
+
+///|
+/// `COUNT(DISTINCT self)` aggregate.
+pub fn[T, K : @dsl.Filterable] Expr::count_distinct(
+  self : Expr[T, K],
+) -> Expr[Int64, @dsl.Agg] {
+  ignore(self.kind.is_filterable())
+  expr_agg_fn(self, "COUNT", true, (None : Int64?))
+}
+
+///|
+/// Window expression (`func OVER (PARTITION BY ... ORDER BY ...)`).
+pub fn[T] Expr::over(
+  self : Expr[T, @dsl.Agg],
+  partition_by~ : Array[@ast.SqlExpr] = [],
+  order_by~ : Array[@ast.OrderItem] = [],
+) -> Expr[T, @dsl.Win] {
+  {
+    ast: @ast.Window(func=self.ast, partition_by~, order_by~),
+    kind: @dsl.Win::{ },
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// `CAST(self AS TEXT)`.
+pub fn[T, K] Expr::cast_text(self : Expr[T, K]) -> Expr[String, K] {
+  {
+    ast: @ast.Cast(self.ast, "TEXT"),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// `CAST(self AS BIGINT)`.
+pub fn[T, K] Expr::cast_int64(self : Expr[T, K]) -> Expr[Int64, K] {
+  {
+    ast: @ast.Cast(self.ast, "BIGINT"),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// `CAST(self AS DOUBLE PRECISION)`.
+pub fn[T, K] Expr::cast_float64(self : Expr[T, K]) -> Expr[Double, K] {
+  {
+    ast: @ast.Cast(self.ast, "DOUBLE PRECISION"),
+    kind: self.kind,
+    order_ast: None,
+    _ty: None,
+  }
+}
+
+///|
+/// `SUM(col)` over a pre-group source column (`T : SqlNum`).
+pub fn[T : SqlNum] AggCol::sum(self : AggCol[T]) -> Expr[T, @dsl.Agg] {
+  sql_num_witness(self._ty)
+  agg_col_fn(self, "SUM", false, (None : T?))
+}
+
+///|
+/// SQL-accurate nullable `SUM(col)` returning `Nullable[T]`.
+#graft.monomorph
+pub fn[T : SqlNum] AggCol::sum_opt(
+  self : AggCol[T],
+) -> Expr[Nullable[T], @dsl.Agg] {
+  sql_num_witness((None : T?))
+  agg_col_fn(self, "SUM", false, (None : Nullable[T]?))
+}
+
+///|
+/// `AVG(col)` over a pre-group source column (`T : SqlNum`).
+pub fn[T : SqlNum] AggCol::avg(self : AggCol[T]) -> Expr[Double, @dsl.Agg] {
+  sql_num_witness(self._ty)
+  agg_col_fn(self, "AVG", false, (None : Double?))
+}
+
+///|
+/// SQL-accurate nullable `AVG(col)` returning `Double?`.
+pub fn[T : SqlNum] AggCol::avg_opt(
+  self : AggCol[T],
+) -> Expr[Double?, @dsl.Agg] {
+  sql_num_witness(self._ty)
+  agg_col_fn(self, "AVG", false, (None : Option[Double?]))
+}
+
+///|
+/// `MIN(col)` over a pre-group source column.
+pub fn[T] AggCol::min(self : AggCol[T]) -> Expr[T, @dsl.Agg] {
+  agg_col_fn(self, "MIN", false, (None : T?))
+}
+
+///|
+/// SQL-accurate nullable `MIN(col)` returning `Nullable[T]`.
+#graft.monomorph
+pub fn[T] AggCol::min_opt(self : AggCol[T]) -> Expr[Nullable[T], @dsl.Agg] {
+  agg_col_fn(self, "MIN", false, (None : Nullable[T]?))
+}
+
+///|
+/// `MAX(col)` over a pre-group source column.
+pub fn[T] AggCol::max(self : AggCol[T]) -> Expr[T, @dsl.Agg] {
+  agg_col_fn(self, "MAX", false, (None : T?))
+}
+
+///|
+/// SQL-accurate nullable `MAX(col)` returning `Nullable[T]`.
+#graft.monomorph
+pub fn[T] AggCol::max_opt(self : AggCol[T]) -> Expr[Nullable[T], @dsl.Agg] {
+  agg_col_fn(self, "MAX", false, (None : Nullable[T]?))
+}
+
+///|
+/// `COUNT(col)` over a pre-group source column.
+pub fn[T] AggCol::count(self : AggCol[T]) -> Expr[Int64, @dsl.Agg] {
+  agg_col_fn(self, "COUNT", false, (None : Int64?))
+}
+
+///|
+/// `COUNT(DISTINCT col)` over a pre-group source column.
+pub fn[T] AggCol::count_distinct(self : AggCol[T]) -> Expr[Int64, @dsl.Agg] {
+  agg_col_fn(self, "COUNT", true, (None : Int64?))
+}
+
+///|
+/// Numeric addition inside an aggregate input (e.g. `s.amount.add(1L).sum()`).
+#graft.monomorph
+pub fn[T : SqlNum, Rhs] AggCol::add(
+  self : AggCol[T],
+  rhs : Rhs,
+) -> AggCol[ArithOut[T, AggOperandVal[Rhs]]] {
+  sql_num_witness((None : T?))
+  #inline match Rhs {
+    AggCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      agg_col_bin_agg(self, 6, rhs, (None : ArithOut[T, V]?))
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      agg_col_bin_val(self, 6, rhs, (None : ArithOut[T, Rhs]?))
+    }
+  }
+}
+
+///|
+/// Numeric subtraction inside an aggregate input.
+#graft.monomorph
+pub fn[T : SqlNum, Rhs] AggCol::sub(
+  self : AggCol[T],
+  rhs : Rhs,
+) -> AggCol[ArithOut[T, AggOperandVal[Rhs]]] {
+  sql_num_witness((None : T?))
+  #inline match Rhs {
+    AggCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      agg_col_bin_agg(self, 7, rhs, (None : ArithOut[T, V]?))
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      agg_col_bin_val(self, 7, rhs, (None : ArithOut[T, Rhs]?))
+    }
+  }
+}
+
+///|
+/// Numeric multiplication inside an aggregate input (e.g. `s.price.mul(s.qty).sum()`).
+#graft.monomorph
+pub fn[T : SqlNum, Rhs] AggCol::mul(
+  self : AggCol[T],
+  rhs : Rhs,
+) -> AggCol[ArithOut[T, AggOperandVal[Rhs]]] {
+  sql_num_witness((None : T?))
+  #inline match Rhs {
+    AggCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      agg_col_bin_agg(self, 8, rhs, (None : ArithOut[T, V]?))
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      agg_col_bin_val(self, 8, rhs, (None : ArithOut[T, Rhs]?))
+    }
+  }
+}
+
+///|
+/// Numeric division inside an aggregate input.
+#graft.monomorph
+pub fn[T : SqlNum, Rhs] AggCol::div(
+  self : AggCol[T],
+  rhs : Rhs,
+) -> AggCol[ArithOut[T, AggOperandVal[Rhs]]] {
+  sql_num_witness((None : T?))
+  #inline match Rhs {
+    AggCol[V] => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[V]?),
+      )
+      agg_col_bin_agg(self, 9, rhs, (None : ArithOut[T, V]?))
+    }
+    _ => {
+      same_base_type_witness(
+        (None : UnwrapOption[T]?),
+        (None : UnwrapOption[Rhs]?),
+      )
+      agg_col_bin_val(self, 9, rhs, (None : ArithOut[T, Rhs]?))
+    }
+  }
+}
+
+///|
+/// `COALESCE(col, fallback)` inside an aggregate input (e.g. `s.amount.coalesce(0L).sum()`).
+#graft.monomorph
+pub fn[T, Rhs] AggCol::coalesce(
+  self : AggCol[T?],
+  fallback : Rhs,
+) -> AggCol[T] {
+  #inline match Rhs {
+    AggCol[V] => {
+      same_base_type_witness((None : T?), (None : V?))
+      agg_col_coalesce_agg(self, fallback)
+    }
+    _ => {
+      same_base_type_witness((None : T?), (None : Rhs?))
+      agg_col_coalesce_val(self, fallback)
+    }
+  }
+}
+
+///|
+pub impl[T : SqlNum] Add for AggCol[T] with add(self, other) {
+  sql_num_witness(self._ty)
+  { ast: @ast.Binary(self.ast, Add, other.ast), _ty: None, }
+}
+
+///|
+pub impl[T : SqlNum] Sub for AggCol[T] with sub(self, other) {
+  sql_num_witness(self._ty)
+  { ast: @ast.Binary(self.ast, Sub, other.ast), _ty: None, }
+}
+
+///|
+pub impl[T : SqlNum] Mul for AggCol[T] with mul(self, other) {
+  sql_num_witness(self._ty)
+  { ast: @ast.Binary(self.ast, Mul, other.ast), _ty: None, }
+}
+
+///|
+pub impl[T : SqlNum] Div for AggCol[T] with div(self, other) {
+  sql_num_witness(self._ty)
+  { ast: @ast.Binary(self.ast, Div, other.ast), _ty: None, }
+}
+
+///|
+/// First `WHEN cond THEN val` branch on a `CASE` expression, inferring output type `T`.
+#graft.monomorph
+pub fn[CK, Val] CaseStart::when(
+  self : CaseStart,
+  cond : Expr[Bool, CK],
+  val : Val,
+) -> CaseBuilder[OperandVal[Val], @dsl.Combined[CK, OperandKind[Val]]] {
+  ignore(self)
+  #inline match Val {
+    Expr[V, K2] => case_start_push(cond, val.to_ast(), val.kind(), (None : V?))
+    @dsl.Expr[V, K2] =>
+      case_start_push(cond, val.to_ast(), val.kind(), (None : V?))
+    @dsl.TypedCol[V] =>
+      case_start_push(cond, val.to_ast(), col_kind(), (None : V?))
+    _ => case_start_push(cond, sql_val_ast(val), scalar_kind(), (None : Val?))
+  }
+}
+
+///|
+/// Appends another `WHEN cond THEN val` branch, verifying `val` matches branch type `T`.
+#graft.monomorph
+pub fn[T, K, CK, Val] CaseBuilder::when(
+  self : CaseBuilder[T, K],
+  cond : Expr[Bool, CK],
+  val : Val,
+) -> CaseBuilder[T, @dsl.Combined[K, @dsl.Combined[CK, OperandKind[Val]]]] {
+  #inline match Val {
+    Expr[V, K2] => {
+      same_base_type_witness((None : T?), (None : V?))
+      case_builder_push(self, cond, val.to_ast(), val.kind())
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness((None : T?), (None : V?))
+      case_builder_push(self, cond, val.to_ast(), val.kind())
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness((None : T?), (None : V?))
+      case_builder_push(self, cond, val.to_ast(), col_kind())
+    }
+    _ => {
+      same_base_type_witness((None : T?), (None : Val?))
+      case_builder_push(self, cond, sql_val_ast(val), scalar_kind())
+    }
+  }
+}
+
+///|
+/// Completes a `CASE` expression with `ELSE fallback`, yielding non-null `Expr[T, ...]`.
+#graft.monomorph
+pub fn[T, K, Val] CaseBuilder::else_(
+  self : CaseBuilder[T, K],
+  fallback : Val,
+) -> Expr[T, @dsl.Combined[K, OperandKind[Val]]] {
+  #inline match Val {
+    Expr[V, K2] => {
+      same_base_type_witness((None : T?), (None : V?))
+      case_builder_else(self, fallback.to_ast(), fallback.kind())
+    }
+    @dsl.Expr[V, K2] => {
+      same_base_type_witness((None : T?), (None : V?))
+      case_builder_else(self, fallback.to_ast(), fallback.kind())
+    }
+    @dsl.TypedCol[V] => {
+      same_base_type_witness((None : T?), (None : V?))
+      case_builder_else(self, fallback.to_ast(), col_kind())
+    }
+    _ => {
+      same_base_type_witness((None : T?), (None : Val?))
+      case_builder_else(self, sql_val_ast(fallback), scalar_kind())
+    }
+  }
+}
+
+///|
+/// Completes a `CASE` expression without `ELSE`, yielding SQL-accurate nullable `Nullable[T]`.
+#graft.monomorph
+pub fn[T, K] CaseBuilder::end(
+  self : CaseBuilder[T, K],
+) -> Expr[Nullable[T], K] {
+  case_builder_end(self, (None : Nullable[T]?))
+}

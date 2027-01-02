@@ -1,0 +1,440 @@
+///|
+/// Flat join-semilattice over normalized SQL semantic kinds (`Scalar < Col < Agg < Win`).
+pub type FlatKindLub[L, R] = match (L, R) {
+  (@dsl.Win, _) => @dsl.Win
+  (_, @dsl.Win) => @dsl.Win
+  (@dsl.Agg, _) => @dsl.Agg
+  (_, @dsl.Agg) => @dsl.Agg
+  (@dsl.Col, _) => @dsl.Col
+  (_, @dsl.Col) => @dsl.Col
+  (@dsl.Scalar, @dsl.Scalar) => @dsl.Scalar
+  _ => CompileError["KindLub expects SQL semantic kinds, got (", L, ", ", R, ")"]
+}
+
+///|
+/// Structurally normalizes nested `@dsl.Combined[A, B]` kinds into a single lattice element.
+pub type NormalizeKind[K] = match K {
+  @dsl.Combined[A, B] => FlatKindLub[NormalizeKind[A], NormalizeKind[B]]
+  @dsl.Scalar => @dsl.Scalar
+  @dsl.Col => @dsl.Col
+  @dsl.Agg => @dsl.Agg
+  @dsl.Win => @dsl.Win
+  _ => CompileError["NormalizeKind expects SQL semantic kind, got ", K]
+}
+
+///|
+/// Compile-time SQL semantic kind join-semilattice (`Scalar < Col < Agg < Win`),
+/// reducing any pair of kinds (including nested `@dsl.Combined[A, B]`) to their
+/// least upper bound with `CompileError[...]` on invalid kind operands.
+pub type KindLub[L, R] = FlatKindLub[NormalizeKind[L], NormalizeKind[R]]
+
+///|
+/// Associated-type parameter slot contract projecting each parameter descriptor's
+/// MoonBit value type `Self::Value` into Match Types (`ParamRow`, `ParamValues`,
+/// `ParamExprs`) and encoding values into `@ast.SqlValue`.
+pub(open) trait SqlParamSlot {
+  type Value
+  fn encode_slot(self : Self, value : Self::Value) -> @ast.SqlValue
+}
+
+///|
+pub(all) struct Int32Slot {}
+
+///|
+pub(all) struct Int64Slot {}
+
+///|
+pub(all) struct UInt64Slot {}
+
+///|
+pub(all) struct DoubleSlot {}
+
+///|
+pub(all) struct BoolSlot {}
+
+///|
+pub(all) struct StringSlot {}
+
+///|
+pub(all) struct BytesSlot {}
+
+///|
+pub(all) struct OptInt64Slot {}
+
+///|
+pub(all) struct OptStringSlot {}
+
+///|
+pub fn Int32Slot::encode_slot(_self : Int32Slot, v : Int32) -> @ast.SqlValue {
+  @exec.ToSql::to_sql(v)
+}
+
+///|
+pub impl SqlParamSlot for Int32Slot {
+  type Value = Int32
+  fn encode_slot(self, v) {
+    Int32Slot::encode_slot(self, v)
+  }
+}
+
+///|
+pub fn Int64Slot::encode_slot(_self : Int64Slot, v : Int64) -> @ast.SqlValue {
+  @exec.ToSql::to_sql(v)
+}
+
+///|
+pub impl SqlParamSlot for Int64Slot {
+  type Value = Int64
+  fn encode_slot(self, v) {
+    Int64Slot::encode_slot(self, v)
+  }
+}
+
+///|
+pub fn UInt64Slot::encode_slot(
+  _self : UInt64Slot,
+  v : UInt64,
+) -> @ast.SqlValue {
+  @exec.ToSql::to_sql(v)
+}
+
+///|
+pub impl SqlParamSlot for UInt64Slot {
+  type Value = UInt64
+  fn encode_slot(self, v) {
+    UInt64Slot::encode_slot(self, v)
+  }
+}
+
+///|
+pub fn DoubleSlot::encode_slot(
+  _self : DoubleSlot,
+  v : Double,
+) -> @ast.SqlValue {
+  @exec.ToSql::to_sql(v)
+}
+
+///|
+pub impl SqlParamSlot for DoubleSlot {
+  type Value = Double
+  fn encode_slot(self, v) {
+    DoubleSlot::encode_slot(self, v)
+  }
+}
+
+///|
+pub fn BoolSlot::encode_slot(_self : BoolSlot, v : Bool) -> @ast.SqlValue {
+  @exec.ToSql::to_sql(v)
+}
+
+///|
+pub impl SqlParamSlot for BoolSlot {
+  type Value = Bool
+  fn encode_slot(self, v) {
+    BoolSlot::encode_slot(self, v)
+  }
+}
+
+///|
+pub fn StringSlot::encode_slot(
+  _self : StringSlot,
+  v : String,
+) -> @ast.SqlValue {
+  @exec.ToSql::to_sql(v)
+}
+
+///|
+pub impl SqlParamSlot for StringSlot {
+  type Value = String
+  fn encode_slot(self, v) {
+    StringSlot::encode_slot(self, v)
+  }
+}
+
+///|
+pub fn BytesSlot::encode_slot(_self : BytesSlot, v : Bytes) -> @ast.SqlValue {
+  @exec.ToSql::to_sql(v)
+}
+
+///|
+pub impl SqlParamSlot for BytesSlot {
+  type Value = Bytes
+  fn encode_slot(self, v) {
+    BytesSlot::encode_slot(self, v)
+  }
+}
+
+///|
+pub fn OptInt64Slot::encode_slot(
+  _self : OptInt64Slot,
+  v : Int64?,
+) -> @ast.SqlValue {
+  @exec.ToSql::to_sql(v)
+}
+
+///|
+pub impl SqlParamSlot for OptInt64Slot {
+  type Value = Int64?
+  fn encode_slot(self, v) {
+    OptInt64Slot::encode_slot(self, v)
+  }
+}
+
+///|
+pub fn OptStringSlot::encode_slot(
+  _self : OptStringSlot,
+  v : String?,
+) -> @ast.SqlValue {
+  @exec.ToSql::to_sql(v)
+}
+
+///|
+pub impl SqlParamSlot for OptStringSlot {
+  type Value = String?
+  fn encode_slot(self, v) {
+    OptStringSlot::encode_slot(self, v)
+  }
+}
+
+///|
+/// Projects a `NamedTuple` of `SqlParamSlot` descriptors into a `NamedTuple` of
+/// their associated `Value` types via `assoc_types` inside a Match Type.
+pub type ParamRow[Spec] = match Spec {
+  #() => #()
+  #(K : V, ..Rest) => #(K : V::Value, ..ParamRow[Rest])
+  _ => CompileError["ParamRow expects a NamedTuple of SqlParamSlot types, got ", Spec]
+}
+
+///|
+/// Projects a `NamedTuple` of `SqlParamSlot` descriptors into a positional tuple
+/// of their associated `Value` types for `Fn[ParamValues[Spec], Out]`.
+pub type ParamValues[Spec] = match Spec {
+  #() => ()
+  #(K : V, ..Rest) => (V::Value, ..ParamValues[Rest])
+  _ => CompileError["ParamValues expects a NamedTuple of SqlParamSlot types, got ", Spec]
+}
+
+///|
+/// Projects a `NamedTuple` of `SqlParamSlot` descriptors into a positional tuple
+/// of bound scalar SQL expressions `Expr[V::Value, @dsl.Scalar]` for
+/// `Fn[ParamExprs[Spec], RowQuery[S]]`.
+pub type ParamExprs[Spec] = match Spec {
+  #() => ()
+  #(K : V, ..Rest) => (Expr[V::Value, @dsl.Scalar], ..ParamExprs[Rest])
+  _ => CompileError["ParamExprs expects a NamedTuple of SqlParamSlot types, got ", Spec]
+}
+
+///|
+/// Internal helper constructing a scalar parameter expression from an encoded `@ast.SqlValue`.
+#doc(hidden)
+pub fn[T] param_scalar_expr(
+  v : @ast.SqlValue,
+  _witness : T,
+) -> Expr[T, @dsl.Scalar] {
+  expr_from_ast(@ast.Param(v), @dsl.Scalar::{ })
+}
+
+///|
+/// Internal helper projecting a single-table `RowQuery[R]` to a subset of column names.
+#doc(hidden)
+pub fn[R, Out] RowQuery::project_names_raw(
+  self : RowQuery[R],
+  keep : Array[String],
+  _out : Out?,
+) -> RowQuery[Out] {
+  let src_items = if self.tables.is_empty() { [] } else { self.tables[0] }
+  let kept : Array[@ast.SelectItem] = []
+  for name in keep {
+    for it in src_items {
+      let col_name = match it.alias_ {
+        Some(al) => al
+        None =>
+          match it.expr {
+            Column(name=n, ..) => n
+            _ => ""
+          }
+      }
+      if col_name == name {
+        kept.push(it)
+        break
+      }
+    }
+  }
+  {
+    ctes: self.ctes,
+    from: self.from,
+    distinct: self.distinct,
+    tables: [kept],
+    qualifiers: self.qualifiers,
+    where_: self.where_,
+    group_by: self.group_by,
+    having: self.having,
+    order_by: self.order_by,
+    limit: self.limit,
+    offset: self.offset,
+    set_ops: self.set_ops,
+    _schema: None,
+  }
+}
+
+///|
+/// Internal helper collecting the label names of a `NamedTuple` schema `R`.
+fn[R : NamedTuple] collect_row_label_names(out : Array[String]) -> Unit {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      out.push(@tuple.label_name[K]())
+      collect_row_label_names[Rest](out)
+    }
+  }
+}
+
+///|
+/// Projects a single-table `RowQuery[R]` down to the compile-time checked key
+/// subset `@tuple.Pick[R, Keys]` (rejecting unknown keys at compile time).
+#graft.monomorph
+pub fn[R : NamedTuple, Keys] RowQuery::pick(
+  self : RowQuery[R],
+) -> RowQuery[@tuple.Pick[R, Keys]] {
+  let names : Array[String] = []
+  collect_row_label_names[@tuple.Pick[R, Keys]](names)
+  self.project_names_raw(names, (None : @tuple.Pick[R, Keys]?))
+}
+
+///|
+/// Omits compile-time checked keys `Keys` from a single-table `RowQuery[R]`,
+/// yielding `RowQuery[@tuple.Drop[R, Keys]]`.
+#graft.monomorph
+pub fn[R : NamedTuple, Keys] RowQuery::drop(
+  self : RowQuery[R],
+) -> RowQuery[@tuple.Drop[R, Keys]] {
+  let names : Array[String] = []
+  collect_row_label_names[@tuple.Drop[R, Keys]](names)
+  self.project_names_raw(names, (None : @tuple.Drop[R, Keys]?))
+}
+
+///|
+/// Encodes a `ParamRow[Spec]` according to `Spec : NamedTuple` of `SqlParamSlot`s
+/// into a positional tuple `ParamExprs[Spec]` of bound scalar SQL expressions.
+fn[Spec : NamedTuple] encode_param_exprs(
+  spec : Spec,
+  values : ParamRow[Spec],
+) -> ParamExprs[Spec] {
+  #inline match Spec {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (slot, rest_spec) = @tuple.split_head(spec)
+      let (val, rest_vals) = @tuple.split_head(values)
+      let encoded = slot.encode_slot(val)
+      let expr : Expr[V::Value, @dsl.Scalar] = param_scalar_expr(encoded, val)
+      @tuple.cons_head(expr, encode_param_exprs[Rest](rest_spec, rest_vals))
+    }
+  }
+}
+
+///|
+/// Unpacks a `ParamRow[Spec]` into positional `ParamValues[Spec]`.
+fn[Spec : NamedTuple] unpack_param_values(
+  values : ParamRow[Spec],
+) -> ParamValues[Spec] {
+  #inline match Spec {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (val, rest_vals) = @tuple.split_head(values)
+      @tuple.cons_head(val, unpack_param_values[Rest](rest_vals))
+    }
+  }
+}
+
+///|
+/// Typed parameterized query binder: projects each `SqlParamSlot`'s `Value`
+/// associated type via Match Types, binds each value to a typed scalar
+/// `Expr[V::Value, @dsl.Scalar]`, and invokes `build` with `Fn[ParamExprs[Spec], RowQuery[S]]`.
+#graft.monomorph
+pub fn[Spec : NamedTuple, S] bind_params(
+  spec : Spec,
+  values : ParamRow[Spec],
+  build : Fn[ParamExprs[Spec], RowQuery[S]],
+) -> RowQuery[S] where All[Spec, SqlParamSlot] {
+  let args = encode_param_exprs[Spec](spec, values)
+  @tuple.call_tupled(build, args)
+}
+
+///|
+/// Invokes `f : Fn[ParamValues[Spec], Out]` with positional arguments unpacked
+/// from a `SqlParamSlot`-validated `ParamRow[Spec]`.
+#graft.monomorph
+pub fn[Spec : NamedTuple, Out] bind_values(
+  spec : Spec,
+  values : ParamRow[Spec],
+  f : Fn[ParamValues[Spec], Out],
+) -> Out {
+  ignore(spec)
+  let args = unpack_param_values[Spec](values)
+  @tuple.call_tupled(f, args)
+}
+
+///|
+/// Builds a parameterized `@dsl.InsertQuery` from `row : R` after proving at
+/// compile time via `where All[R, @exec.ToSql]` that every column is bindable.
+#graft.monomorph
+pub fn[R : NamedTuple] insert_checked_row(
+  table : String,
+  row : R,
+) -> @dsl.InsertQuery where All[R, @exec.ToSql] {
+  insert_row[R](table, row)
+}
+
+///|
+/// Executes `q` using an ambient `given db : @exec.Session`, returning all decoded rows.
+#graft.monomorph
+pub fn[S] fetch_all_using(q : RowQuery[S]) using (
+  db : @exec.Session,
+) -> Array[S] raise @exec.ExecError {
+  exec_fetch_all(
+    db,
+    row_query_map_cursor(
+      q,
+      fn(cur) {
+        let pos = new_cursor_pos(0)
+        decode_scope_pos[S](cur, pos)
+      },
+    ),
+  )
+}
+
+///|
+/// Executes `q` using an ambient `given db : @exec.Session`, returning exactly one row.
+#graft.monomorph
+pub fn[S] fetch_one_using(q : RowQuery[S]) using (
+  db : @exec.Session,
+) -> S raise @exec.ExecError {
+  exec_fetch_one(
+    db,
+    row_query_map_cursor(
+      q,
+      fn(cur) {
+        let pos = new_cursor_pos(0)
+        decode_scope_pos[S](cur, pos)
+      },
+    ),
+  )
+}
+
+///|
+/// Executes `q` using an ambient `given db : @exec.Session`, returning zero or one row.
+#graft.monomorph
+pub fn[S] fetch_opt_using(q : RowQuery[S]) using (
+  db : @exec.Session,
+) -> S? raise @exec.ExecError {
+  exec_fetch_opt(
+    db,
+    row_query_map_cursor(
+      q,
+      fn(cur) {
+        let pos = new_cursor_pos(0)
+        decode_scope_pos[S](cur, pos)
+      },
+    ),
+  )
+}

@@ -1,0 +1,857 @@
+///|
+/// Canonical declarative `@sylquel.select! { ... }` DSL lowering to SQL.
+///
+/// Dialect-agnostic grammar (pre-rendered statically for Postgres, SQLite, and
+/// MySQL and dispatched automatically on `db.dialect()` at execution time):
+///   distinct                            // optional
+///   from <table|ConstQuery> [as <alias>]
+///   [inner_join|join|left_join|right_join|full_join] <source> [as <alias>] on <expr>
+///   cross_join <source> [as <alias>]
+///   select { alias: expr, ... }         // or `expr as alias` / `expr`
+///   where <expr> | where { p1, p2 }
+///   group_by <expr>, ... | group_by { ... }
+///   having <expr> | having { ... }
+///   order_by <expr> [asc|desc], ... | order_by { ... }
+///   limit <expr>
+///   offset <expr>
+priv struct DslSelect {
+  mut distinct : Bool
+  mut from_sql : String?
+  joins : Array[String]
+  select_items : Array[String]
+  filters : Array[String]
+  group_by_items : Array[String]
+  havings : Array[String]
+  sort_items : Array[String]
+  mut limit_sql : String?
+  mut offset_sql : String?
+}
+
+///|
+fn DslSelect::new() -> DslSelect {
+  {
+    distinct: false,
+    from_sql: None,
+    joins: [],
+    select_items: [],
+    filters: [],
+    group_by_items: [],
+    havings: [],
+    sort_items: [],
+    limit_sql: None,
+    offset_sql: None,
+  }
+}
+
+///|
+fn is_dsl_ws(cu : Int) -> Bool {
+  cu == 0x20 || cu == 0x09 || cu == 0x0a || cu == 0x0d
+}
+
+///|
+fn is_dsl_ident_start(cu : Int) -> Bool {
+  (cu >= 0x41 && cu <= 0x5a) || (cu >= 0x61 && cu <= 0x7a) || cu == 0x5f
+}
+
+///|
+fn is_dsl_digit(cu : Int) -> Bool {
+  cu >= 0x30 && cu <= 0x39
+}
+
+///|
+fn is_dsl_ident_cont(cu : Int) -> Bool {
+  is_dsl_ident_start(cu) || is_dsl_digit(cu)
+}
+
+///|
+fn is_plain_ident(s : String) -> Bool {
+  if s.is_empty() {
+    return false
+  }
+  if !is_dsl_ident_start(s.code_unit_at(0).to_int()) {
+    return false
+  }
+  for i in 1..<s.length() {
+    if !is_dsl_ident_cont(s.code_unit_at(i).to_int()) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn skip_dsl_ws(src : String, start : Int32) -> Int32 {
+  let len = src.length()
+  let mut i = start
+  while i < len && is_dsl_ws(src.code_unit_at(i).to_int()) {
+    i += 1
+  }
+  i
+}
+
+///|
+fn skip_dsl_quoted(
+  src : String,
+  start : Int32,
+  quote_cu : Int,
+) -> Result[Int32, String] {
+  let len = src.length()
+  let mut i = start + 1
+  while i < len {
+    let cu = src.code_unit_at(i).to_int()
+    if quote_cu == 0x22 && cu == 0x5c && i + 1 < len {
+      i += 2
+      continue
+    }
+    if cu == quote_cu {
+      if i + 1 < len && src.code_unit_at(i + 1).to_int() == quote_cu {
+        i += 2
+        continue
+      }
+      return Ok(i + 1)
+    }
+    i += 1
+  }
+  Err("sylquel: unterminated string literal in select DSL")
+}
+
+///|
+fn read_dsl_ident_at(src : String, start : Int32) -> (String, Int32) {
+  let len = src.length()
+  let mut i = start
+  while i < len && is_dsl_ident_cont(src.code_unit_at(i).to_int()) {
+    i += 1
+  }
+  let tok = #(ident = src.clamped_view(start~, end=i).to_owned(), next = i)
+  (tok.ident, tok.next)
+}
+
+///|
+fn strip_dsl_comments(src : String) -> Result[String, String] {
+  let buf = StringBuilder()
+  let len = src.length()
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = src.code_unit_at(i).to_int()
+    if cu == 0x27 || cu == 0x22 {
+      match skip_dsl_quoted(src, i, cu) {
+        Ok(end_pos) => {
+          buf.write_string(src.clamped_view(start=i, end=end_pos).to_owned())
+          i = end_pos
+        }
+        Err(e) => return Err(e)
+      }
+    } else if cu == 0x2d && i + 1 < len && src.code_unit_at(i + 1).to_int() == 0x2d {
+      i += 2
+      while i < len && src.code_unit_at(i).to_int() != 0x0a {
+        i += 1
+      }
+    } else if cu == 0x2f && i + 1 < len && src.code_unit_at(i + 1).to_int() == 0x2f {
+      i += 2
+      while i < len && src.code_unit_at(i).to_int() != 0x0a {
+        i += 1
+      }
+    } else if cu == 0x2f && i + 1 < len && src.code_unit_at(i + 1).to_int() == 0x2a {
+      let start = i
+      i += 2
+      let mut closed = false
+      while i + 1 < len {
+        if src.code_unit_at(i).to_int() == 0x2a && src.code_unit_at(i + 1).to_int() == 0x2f {
+          i += 2
+          closed = true
+          break
+        }
+        if src.code_unit_at(i).to_int() == 0x0a {
+          buf.write_char('\n')
+        }
+        i += 1
+      }
+      if !closed {
+        return Err("sylquel: unterminated block comment at \{start}")
+      }
+      buf.write_char(' ')
+    } else {
+      let run_start = i
+      i += 1
+      while i < len {
+        let c2 = src.code_unit_at(i).to_int()
+        if c2 == 0x27 || c2 == 0x22 || c2 == 0x2d || c2 == 0x2f {
+          break
+        }
+        i += 1
+      }
+      buf.write_view(src.clamped_view(start=run_start, end=i))
+    }
+  }
+  Ok(buf.to_string())
+}
+
+///|
+fn find_matching_delim(
+  src : String,
+  open_pos : Int32,
+  open_cu : Int,
+  close_cu : Int,
+) -> Result[Int32, String] {
+  let len = src.length()
+  let mut i = open_pos + 1
+  let mut depth : Int32 = 1
+  while i < len {
+    let cu = src.code_unit_at(i).to_int()
+    if cu == 0x27 || cu == 0x22 {
+      match skip_dsl_quoted(src, i, cu) {
+        Ok(end_pos) => i = end_pos
+        Err(e) => return Err(e)
+      }
+    } else if cu == open_cu {
+      depth += 1
+      i += 1
+    } else if cu == close_cu {
+      depth -= 1
+      if depth == 0 {
+        return Ok(i)
+      }
+      i += 1
+    } else {
+      i += 1
+    }
+  }
+  let ch = match open_cu {
+    0x28 => "("
+    0x29 => ")"
+    0x7b => "{"
+    0x7d => "}"
+    _ => "?"
+  }
+  Err("sylquel: unmatched '\{ch}' in select DSL")
+}
+
+///|
+fn is_dsl_clause_kw(lower_word : String) -> Bool {
+  match lower_word {
+    "distinct"
+    | "from"
+    | "join"
+    | "inner_join"
+    | "left_join"
+    | "right_join"
+    | "full_join"
+    | "cross_join"
+    | "select"
+    | "where"
+    | "group_by"
+    | "having"
+    | "order_by"
+    | "limit"
+    | "offset" => true
+    _ => false
+  }
+}
+
+///|
+fn flush_atom(out : StringBuilder, atom : String) -> Unit {
+  if !atom.is_empty() {
+    out.write_string(atom)
+  }
+}
+
+///|
+/// Desugars canonical MoonBit-flavored SQL expressions inside `select!`:
+/// `==` -> `=`, `!=` -> `<>`, `&&` -> `AND`, `||` -> `OR`, `count()` -> `COUNT(*)`,
+/// preserving `p.name`, `:param`, SQL literals, and function calls verbatim.
+fn desugar_dsl_expr(src : String) -> Result[String, String] {
+  let out = StringBuilder()
+  let mut atom = ""
+  let len = src.length()
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = src.code_unit_at(i).to_int()
+    if cu == 0x27 || cu == 0x22 {
+      match skip_dsl_quoted(src, i, cu) {
+        Ok(end_pos) => {
+          flush_atom(out, atom)
+          atom = src.clamped_view(start=i, end=end_pos).to_owned()
+          i = end_pos
+        }
+        Err(e) => return Err(e)
+      }
+      continue
+    }
+    if is_dsl_ws(cu) {
+      flush_atom(out, atom)
+      atom = ""
+      out.write_char(' ')
+      i = skip_dsl_ws(src, i)
+      continue
+    }
+    if cu == 0x28 {
+      match find_matching_delim(src, i, 0x28, 0x29) {
+        Ok(close_pos) => {
+          let inner_raw = src.clamped_view(
+            start=i + 1,
+            end=close_pos,
+          ).to_owned()
+          let inner = match desugar_dsl_expr(inner_raw) {
+            Ok(s) => s
+            Err(e) => return Err(e)
+          }
+          if !atom.is_empty() &&
+            lower_ascii_str(atom) == "count" &&
+            inner.trim().is_empty() {
+            atom = "COUNT(*)"
+          } else if !atom.is_empty() {
+            atom = "\{atom}(\{inner})"
+          } else {
+            atom = "(\{inner})"
+          }
+          i = close_pos + 1
+        }
+        Err(e) => return Err(e)
+      }
+      continue
+    }
+    if i + 1 < len {
+      let c2 = src.code_unit_at(i + 1).to_int()
+      if cu == 0x3d && c2 == 0x3d {
+        flush_atom(out, atom)
+        atom = ""
+        out.write_string(" = ")
+        i += 2
+        continue
+      }
+      if cu == 0x21 && c2 == 0x3d {
+        flush_atom(out, atom)
+        atom = ""
+        out.write_string(" <> ")
+        i += 2
+        continue
+      }
+      if cu == 0x26 && c2 == 0x26 {
+        flush_atom(out, atom)
+        atom = ""
+        out.write_string(" AND ")
+        i += 2
+        continue
+      }
+      if cu == 0x7c && c2 == 0x7c {
+        flush_atom(out, atom)
+        atom = ""
+        out.write_string(" OR ")
+        i += 2
+        continue
+      }
+      if (cu == 0x3c && c2 == 0x3d) ||
+        (cu == 0x3e && c2 == 0x3d) ||
+        (cu == 0x3c && c2 == 0x3e) {
+        flush_atom(out, atom)
+        atom = ""
+        out.write_char(' ')
+        out.write_string(src.clamped_view(start=i, end=i + 2).to_owned())
+        out.write_char(' ')
+        i += 2
+        continue
+      }
+    }
+    // Leading `!` boolean negation -> `NOT `
+    if cu == 0x21 {
+      flush_atom(out, atom)
+      atom = ""
+      out.write_string("NOT ")
+      i += 1
+      continue
+    }
+    // Qualified member `alias.col`
+    if cu == 0x2e &&
+      !atom.is_empty() &&
+      i + 1 < len &&
+      is_dsl_ident_start(src.code_unit_at(i + 1).to_int()) {
+      let (mname, after_m) = read_dsl_ident_at(src, i + 1)
+      atom = "\{atom}.\{mname}"
+      i = after_m
+      continue
+    }
+    if is_dsl_ident_start(cu) {
+      let (ident, after_id) = read_dsl_ident_at(src, i)
+      flush_atom(out, atom)
+      atom = ident
+      i = after_id
+      continue
+    }
+    if is_dsl_digit(cu) {
+      let start = i
+      while i < len && is_dsl_digit(src.code_unit_at(i).to_int()) {
+        i += 1
+      }
+      if i + 1 < len &&
+        src.code_unit_at(i).to_int() == 0x2e &&
+        is_dsl_digit(src.code_unit_at(i + 1).to_int()) {
+        i += 1
+        while i < len && is_dsl_digit(src.code_unit_at(i).to_int()) {
+          i += 1
+        }
+      }
+      flush_atom(out, atom)
+      atom = src.clamped_view(start~, end=i).to_owned()
+      continue
+    }
+    if cu == 0x3a &&
+      i + 1 < len &&
+      is_dsl_ident_start(src.code_unit_at(i + 1).to_int()) {
+      let (pname, after_p) = read_dsl_ident_at(src, i + 1)
+      flush_atom(out, atom)
+      atom = ""
+      out.write_char(':')
+      out.write_string(pname)
+      i = after_p
+      continue
+    }
+    flush_atom(out, atom)
+    atom = ""
+    let run_start = i
+    i += 1
+    while i < len {
+      let c2 = src.code_unit_at(i).to_int()
+      if c2 == 0x27 ||
+        c2 == 0x22 ||
+        is_dsl_ws(c2) ||
+        c2 == 0x28 ||
+        c2 == 0x3d ||
+        c2 == 0x21 ||
+        c2 == 0x26 ||
+        c2 == 0x7c ||
+        c2 == 0x3c ||
+        c2 == 0x3e ||
+        c2 == 0x2e ||
+        c2 == 0x3a ||
+        is_dsl_ident_start(c2) ||
+        is_dsl_digit(c2) {
+        break
+      }
+      i += 1
+    }
+    out.write_view(src.clamped_view(start=run_start, end=i))
+  }
+  flush_atom(out, atom)
+  Ok(out.to_string().trim().to_owned())
+}
+
+///|
+fn ends_with_continuation_token(trimmed : String) -> Bool {
+  if trimmed.is_empty() {
+    return false
+  }
+  let last = trimmed.code_unit_at(trimmed.length() - 1).to_int()
+  last == 0x2c ||
+  last == 0x3a ||
+  last == 0x28 ||
+  last == 0x2b ||
+  last == 0x2d ||
+  last == 0x2a ||
+  last == 0x2f ||
+  last == 0x3d ||
+  last == 0x3c ||
+  last == 0x3e ||
+  last == 0x26 ||
+  last == 0x7c
+}
+
+///|
+fn starts_with_continuation_token(trimmed : String) -> Bool {
+  if trimmed.is_empty() {
+    return false
+  }
+  let first = trimmed.code_unit_at(0).to_int()
+  first == 0x2e || first == 0x29 || first == 0x26 || first == 0x7c
+}
+
+///|
+fn split_dsl_block_items(raw : String) -> Result[Array[String], String] {
+  let items : Array[String] = []
+  let len = raw.length()
+  let mut i : Int32 = 0
+  let mut start : Int32 = 0
+  let mut pdepth : Int32 = 0
+  while i < len {
+    let cu = raw.code_unit_at(i).to_int()
+    if cu == 0x27 || cu == 0x22 {
+      match skip_dsl_quoted(raw, i, cu) {
+        Ok(end_pos) => i = end_pos
+        Err(e) => return Err(e)
+      }
+      continue
+    }
+    if cu == 0x28 {
+      pdepth += 1
+      i += 1
+      continue
+    }
+    if cu == 0x29 {
+      if pdepth > 0 {
+        pdepth -= 1
+      }
+      i += 1
+      continue
+    }
+    if pdepth == 0 && (cu == 0x2c || cu == 0x3b) {
+      let chunk = raw.clamped_view(start~, end=i).to_owned().trim().to_owned()
+      if !chunk.is_empty() {
+        items.push(chunk)
+      }
+      i += 1
+      start = i
+      continue
+    }
+    if pdepth == 0 && cu == 0x0a {
+      let cur = raw.clamped_view(start~, end=i).to_owned().trim().to_owned()
+      if !cur.is_empty() && !ends_with_continuation_token(cur) {
+        let mut next_i = i + 1
+        while next_i < len &&
+          (raw.code_unit_at(next_i).to_int() == 0x20 ||
+            raw.code_unit_at(next_i).to_int() == 0x09 ||
+            raw.code_unit_at(next_i).to_int() == 0x0d) {
+          next_i += 1
+        }
+        let mut line_end = next_i
+        while line_end < len && raw.code_unit_at(line_end).to_int() != 0x0a {
+          line_end += 1
+        }
+        let next_line = raw.clamped_view(
+          start=next_i,
+          end=line_end,
+        ).to_owned().trim().to_owned()
+        if !next_line.is_empty() && !starts_with_continuation_token(next_line) {
+          let lower_next = lower_ascii_str(next_line)
+          let next_is_op_kw = lower_next.has_prefix("and ") ||
+            lower_next.has_prefix("or ") ||
+            lower_next.has_prefix("on ")
+          if !next_is_op_kw {
+            items.push(cur)
+            i += 1
+            start = i
+            continue
+          }
+        }
+      }
+    }
+    i += 1
+  }
+  let tail = raw.clamped_view(start~, end=len).to_owned().trim().to_owned()
+  if !tail.is_empty() {
+    items.push(tail)
+  }
+  Ok(items)
+}
+
+///|
+fn find_top_level_kw(
+  raw : String,
+  lower_target : String,
+) -> Result[Int32?, String] {
+  let len = raw.length()
+  let mut i : Int32 = 0
+  let mut pdepth : Int32 = 0
+  let mut bdepth : Int32 = 0
+  while i < len {
+    let cu = raw.code_unit_at(i).to_int()
+    if cu == 0x27 || cu == 0x22 {
+      match skip_dsl_quoted(raw, i, cu) {
+        Ok(end_pos) => i = end_pos
+        Err(e) => return Err(e)
+      }
+      continue
+    }
+    if cu == 0x28 {
+      pdepth += 1
+      i += 1
+      continue
+    }
+    if cu == 0x29 {
+      if pdepth > 0 {
+        pdepth -= 1
+      }
+      i += 1
+      continue
+    }
+    if cu == 0x7b {
+      bdepth += 1
+      i += 1
+      continue
+    }
+    if cu == 0x7d {
+      if bdepth > 0 {
+        bdepth -= 1
+      }
+      i += 1
+      continue
+    }
+    if pdepth == 0 && bdepth == 0 && is_dsl_ident_start(cu) {
+      let (w, after_w) = read_dsl_ident_at(raw, i)
+      let prev_dot = i > 0 && raw.code_unit_at(i - 1).to_int() == 0x2e
+      if !prev_dot && lower_ascii_str(w) == lower_target {
+        return Ok(Some(i))
+      }
+      i = after_w
+      continue
+    }
+    i += 1
+  }
+  Ok(None)
+}
+
+///|
+fn find_last_top_level_kw(
+  raw : String,
+  lower_target : String,
+) -> Result[Int32?, String] {
+  let len = raw.length()
+  let mut i : Int32 = 0
+  let mut pdepth : Int32 = 0
+  let mut last_hit : Int32? = None
+  while i < len {
+    let cu = raw.code_unit_at(i).to_int()
+    if cu == 0x27 || cu == 0x22 {
+      match skip_dsl_quoted(raw, i, cu) {
+        Ok(end_pos) => i = end_pos
+        Err(e) => return Err(e)
+      }
+      continue
+    }
+    if cu == 0x28 {
+      pdepth += 1
+      i += 1
+      continue
+    }
+    if cu == 0x29 {
+      if pdepth > 0 {
+        pdepth -= 1
+      }
+      i += 1
+      continue
+    }
+    if pdepth == 0 && is_dsl_ident_start(cu) {
+      let (w, after_w) = read_dsl_ident_at(raw, i)
+      let prev_dot = i > 0 && raw.code_unit_at(i - 1).to_int() == 0x2e
+      if !prev_dot && lower_ascii_str(w) == lower_target {
+        last_hit = Some(i)
+      }
+      i = after_w
+      continue
+    }
+    i += 1
+  }
+  Ok(last_hit)
+}
+
+///|
+fn parse_dsl_select_item(raw : String) -> Result[String, String] {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return Err("sylquel: empty item in select { ... }")
+  }
+  // Check leading `alias: <expr>`
+  if is_dsl_ident_start(s.code_unit_at(0).to_int()) {
+    let (head, after_head) = read_dsl_ident_at(s, 0)
+    let colon_pos = skip_dsl_ws(s, after_head)
+    if colon_pos < s.length() && s.code_unit_at(colon_pos).to_int() == 0x3a {
+      let is_double_colon = colon_pos + 1 < s.length() &&
+        s.code_unit_at(colon_pos + 1).to_int() == 0x3a
+      if !is_double_colon {
+        let rhs_raw = s.clamped_view(
+          start=colon_pos + 1,
+          end=s.length(),
+        ).to_owned().trim().to_owned()
+        if rhs_raw.is_empty() {
+          return Err("sylquel: missing expression for projection '\{head}'")
+        }
+        return match desugar_dsl_expr(rhs_raw) {
+          Ok(expr_sql) => Ok("\{expr_sql} AS \{head}")
+          Err(e) => Err(e)
+        }
+      }
+    }
+  }
+  // Check trailing `<expr> as <alias>`
+  match find_last_top_level_kw(s, "as") {
+    Ok(Some(as_pos)) => {
+      let lhs_raw = s.clamped_view(
+        start=0,
+        end=as_pos,
+      ).to_owned().trim().to_owned()
+      let rhs_raw = s.clamped_view(
+        start=as_pos + 2,
+        end=s.length(),
+      ).to_owned().trim().to_owned()
+      if !lhs_raw.is_empty() && is_plain_ident(rhs_raw) {
+        return match desugar_dsl_expr(lhs_raw) {
+          Ok(expr_sql) => Ok("\{expr_sql} AS \{rhs_raw}")
+          Err(e) => Err(e)
+        }
+      }
+    }
+    Ok(None) => ()
+    Err(e) => return Err(e)
+  }
+  desugar_dsl_expr(s)
+}
+
+///|
+fn parse_dsl_sort_item(raw : String) -> Result[String, String] {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return Err("sylquel: empty order_by expression")
+  }
+  let mut i = s.length()
+  while i > 0 && is_dsl_ws(s.code_unit_at(i - 1).to_int()) {
+    i -= 1
+  }
+  let mut word_start = i
+  while word_start > 0 && is_dsl_ident_cont(s.code_unit_at(word_start - 1).to_int()) {
+    word_start -= 1
+  }
+  if word_start > 0 && word_start < i {
+    let last_word = lower_ascii_str(
+      s.clamped_view(start=word_start, end=i).to_owned(),
+    )
+    let before = s.clamped_view(
+      start=0,
+      end=word_start,
+    ).to_owned().trim().to_owned()
+    if !before.is_empty() && (last_word == "asc" || last_word == "desc") {
+      let dir = if last_word == "desc" { "DESC" } else { "ASC" }
+      return match desugar_dsl_expr(before) {
+        Ok(expr_sql) => Ok("\{expr_sql} \{dir}")
+        Err(e) => Err(e)
+      }
+    }
+  }
+  desugar_dsl_expr(s)
+}
+
+///|
+fn strip_leading_as_kw(s : String) -> String? {
+  if s.length() >= 3 &&
+    lower_ascii_str(s.clamped_view(start=0, end=2).to_owned()) == "as" &&
+    is_dsl_ws(s.code_unit_at(2).to_int()) {
+    Some(s.clamped_view(start=2, end=s.length()).to_owned().trim().to_owned())
+  } else {
+    None
+  }
+}
+
+///|
+fn expand_named_subquery(
+  name : String,
+  alias_name : String,
+  queries : Map[String, ConstQueryInfo],
+  visiting : Array[String],
+  depth : Int32,
+) -> Result[String, String] {
+  if visiting.contains(name) {
+    return Err("sylquel: cyclic subquery reference '\{name}'")
+  }
+  if depth >= 8 {
+    return Err("sylquel: subquery expansion exceeded max depth (8)")
+  }
+  match queries.get(name) {
+    Some(target) => {
+      let next_vis = visiting.copy()
+      next_vis.push(name)
+      match expand_const_item_to_sql(target, queries, next_vis, depth + 1) {
+        Ok(inner_sql) => Ok("(\{inner_sql}) AS \{alias_name}")
+        Err(e) => Err(e)
+      }
+    }
+    None => Err("sylquel: unknown const query '\{name}' in FROM subquery")
+  }
+}
+
+///|
+fn parse_dsl_from_source(
+  raw : String,
+  queries : Map[String, ConstQueryInfo],
+  visiting : Array[String],
+  depth : Int32,
+) -> Result[String, String] {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return Err("sylquel: empty FROM source in select DSL")
+  }
+  // Parenthesized subquery: `(ConstQuery) [as] alias` or `(\{ConstQuery}) [as] alias`
+  if s.code_unit_at(0).to_int() == 0x28 {
+    match find_matching_delim(s, 0, 0x28, 0x29) {
+      Ok(close_pos) => {
+        let inner = s.clamped_view(
+          start=1,
+          end=close_pos,
+        ).to_owned().trim().to_owned()
+        let after = s.clamped_view(
+          start=close_pos + 1,
+          end=s.length(),
+        ).to_owned().trim().to_owned()
+        if after.is_empty() {
+          return Err(
+            "sylquel: parenthesized subquery in FROM requires an alias",
+          )
+        }
+        let alias_part = strip_leading_as_kw(after).unwrap_or(after)
+        if !is_plain_ident(alias_part) {
+          return Err(
+            "sylquel: invalid subquery alias '\{alias_part}' in FROM clause",
+          )
+        }
+        if is_plain_ident(inner) {
+          if inner.has_prefix("__sylquel_sub_") {
+            return Ok("(\{inner}) AS \{alias_part}")
+          }
+          return expand_named_subquery(
+            inner,
+            alias_part,
+            queries,
+            visiting,
+            depth,
+          )
+        }
+        return Ok("(\{inner}) AS \{alias_part}")
+      }
+      Err(e) => return Err(e)
+    }
+  }
+  // Canonical `<table> [as <alias>]` or `<ConstQuery> as <alias>`
+  if is_dsl_ident_start(s.code_unit_at(0).to_int()) {
+    let (head, after_head) = read_dsl_ident_at(s, 0)
+    let rest = s.clamped_view(
+      start=after_head,
+      end=s.length(),
+    ).to_owned().trim().to_owned()
+    if rest.is_empty() {
+      if queries.contains(head) {
+        return Err(
+          "sylquel: const query '\{head}' in FROM requires an alias (e.g. `from \{head} as q`)",
+        )
+      }
+      return Ok(head)
+    }
+    let alias_part = strip_leading_as_kw(rest).unwrap_or(rest)
+    if !is_plain_ident(alias_part) {
+      return Err(
+        "sylquel: invalid table alias '\{alias_part}' for source '\{head}'",
+      )
+    }
+    if queries.contains(head) {
+      return expand_named_subquery(head, alias_part, queries, visiting, depth)
+    }
+    return Ok("\{head} AS \{alias_part}")
+  }
+  Err("sylquel: invalid FROM source '\{s}' in select DSL")
+}
+
+///|
+fn join_kw_sql(lower_kw : String) -> String {
+  match lower_kw {
+    "left_join" => "LEFT JOIN"
+    "right_join" => "RIGHT JOIN"
+    "full_join" => "FULL JOIN"
+    "cross_join" => "CROSS JOIN"
+    _ => "JOIN"
+  }
+}

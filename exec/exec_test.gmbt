@@ -1,0 +1,256 @@
+///|
+#derive(Eq, Debug)
+struct UserRow {
+  id : Int64
+  name : String
+  email : String?
+}
+
+///|
+test "codecs decode primitives and nullables" {
+  let row = @exec.Row::from_values(
+    ["id", "name", "email", "active"],
+    [.Int32(7), .Text("alice"), .Null, .Bool(true)],
+  )
+  let id : Int64 = row.decode_at(0)
+  let name : String = row.decode("name")
+  let email : String? = row.decode("email")
+  let active : Bool = row.decode("active")
+  assert_eq(id, 7L)
+  assert_eq(name, "alice")
+  assert_eq(email, None)
+  assert_eq(active, true)
+
+  let mut mismatch = false
+  try {
+    let bad : Int64 = row.decode("name")
+    ignore(bad)
+  } catch {
+    @exec.TypeMismatch(column="name", expected="Int64", actual="String") =>
+      mismatch = true
+    _ => ()
+  }
+  assert_true(mismatch)
+}
+
+///|
+test "tuple FromRow and TableMeta find_by_pk/delete_by_pk" {
+  let db = @exec.MockExecutor::new(dialect=Postgres)
+  let users : @exec.TableMeta[UserRow, Int64] = @exec.TableMeta::new(
+    "users",
+    "id",
+    ["id", "name", "email"],
+    row => {
+      { id: row.decode_at(0), name: row.decode_at(1), email: row.decode_at(2), }
+    },
+  )
+  db.push_rows(
+    [
+      @exec.Row::from_values(
+        ["id", "name", "email"],
+        [.Int64(42L), .Text("bob"), .Text("bob@example.com")],
+      ),
+    ],
+  )
+  let found = @exec.find_by_pk(db, users, 42L)
+  assert_eq(
+    found,
+    Some({ id: 42L, name: "bob", email: Some("bob@example.com"), }),
+  )
+  assert_eq(
+    db.last_sql().unwrap().sql,
+    "SELECT \"id\", \"name\", \"email\" FROM \"users\" WHERE \"id\" = $1",
+  )
+
+  db.push_affected(1UL)
+  assert_eq(@exec.delete_by_pk(db, users, 42L), 1UL)
+  assert_eq(
+    db.last_sql().unwrap().sql,
+    "DELETE FROM \"users\" WHERE \"id\" = $1",
+  )
+
+  db.push_rows(
+    [@exec.Row::from_values(["id", "name"], [.Int64(1L), .Text("x")])],
+  )
+  let pair_q : @exec.Query[(Int64, String)] = @exec.Query::select(
+    @ast.parse_select("SELECT id, name FROM users"),
+  )
+  assert_eq(@exec.fetch_one(db, pair_q), (1L, "x"))
+}
+
+///|
+test "fetch_one rejects empty and multi-row results" {
+  let db = @exec.MockExecutor::new(dialect=Sqlite)
+  let q : @exec.Query[Int64] = @exec.Query::select(
+    @ast.parse_select("SELECT id FROM users"),
+  )
+  db.push_rows([])
+  let mut not_found = false
+  ignore(@exec.fetch_one(db, q)) catch {
+    @exec.NotFound => not_found = true
+    _ => ()
+  }
+  assert_true(not_found)
+
+  db.push_rows(
+    [
+      @exec.Row::from_values(["id"], [.Int64(1L)]),
+      @exec.Row::from_values(["id"], [.Int64(2L)]),
+    ],
+  )
+  let mut too_many = false
+  ignore(@exec.fetch_one(db, q)) catch {
+    @exec.TooManyRows(count=2) => too_many = true
+    _ => ()
+  }
+  assert_true(too_many)
+}
+
+///|
+fn assert_savepoint_rejected(name : String) using (
+  sess : @exec.Session,
+) -> Unit raise {
+  let mut rejected = false
+  sess.savepoint(name) catch {
+    @exec.Backend(..) => rejected = true
+    _ => ()
+  }
+  assert_true(rejected)
+}
+
+///|
+test "Session savepoints quote identifiers per dialect and reject invalid names" {
+  let pg_mock = @exec.MockExecutor::new(dialect=Postgres)
+  given sess : @exec.Session = @exec.Session::new(pg_mock)
+  sess.savepoint("sp1\"; DROP TABLE users; --")
+  assert_eq(
+    pg_mock.last_sql().unwrap().sql,
+    "SAVEPOINT \"sp1\"\"; DROP TABLE users; --\"",
+  )
+  sess.rollback_to("sp_1")
+  assert_eq(pg_mock.last_sql().unwrap().sql, "ROLLBACK TO SAVEPOINT \"sp_1\"")
+  sess.release_savepoint("sp_1")
+  assert_eq(pg_mock.last_sql().unwrap().sql, "RELEASE SAVEPOINT \"sp_1\"")
+
+  let my_mock = @exec.MockExecutor::new(dialect=Mysql)
+  let my = @exec.Session::new(my_mock)
+  my.savepoint("sp`x")
+  assert_eq(my_mock.last_sql().unwrap().sql, "SAVEPOINT `sp``x`")
+
+  for bad_name in ["", "a\u{0000}b"] {
+    assert_savepoint_rejected(bad_name)
+  }
+}
+
+///|
+suberror DomainTxAbort {
+  InsufficientFunds
+}
+
+///|
+struct CountingCursorExec {
+  rows : Array[@exec.Row]
+  mut visited : Int32
+}
+
+///|
+impl @exec.Executor for CountingCursorExec with fn dialect(_self) {
+  @ast.Sqlite
+}
+
+///|
+impl @exec.Executor for CountingCursorExec with fn query_rows(self, _sql) {
+  self.rows
+}
+
+///|
+impl @exec.Executor for CountingCursorExec with fn for_each_cursor(
+  self,
+  _sql,
+  visit,
+) -> Unit raise @exec.ExecError {
+  for row in self.rows {
+    self.visited += 1
+    let keep = visit(row) catch {
+      e => raise Decode(e)
+    }
+    if !keep {
+      break
+    }
+  }
+}
+
+///|
+impl @exec.Executor for CountingCursorExec with fn exec_stmt(_self, _sql) {
+  0UL
+}
+
+///|
+test "FromCursor UInt64, fetch_one/fetch_opt 2-row short-circuit, and nested error-polymorphic with_tx" {
+  // 1. FromCursor for UInt64 and UInt64?
+  let row = @exec.Row::from_values(["u", "u_opt"], [.UInt64(999UL), .Null])
+  let u : UInt64 = @exec.cursor_decode(row, 0)
+  let u_opt : UInt64? = @exec.cursor_decode(row, 1)
+  assert_eq(u, 999UL)
+  assert_eq(u_opt, None)
+
+  // 2. fetch_one & fetch_opt short-circuit after 2 rows on cursor path
+  let many : Array[@exec.Row] = []
+  for i in 0..<50 {
+    many.push(@exec.Row::from_values(["u"], [.UInt64(i.to_uint64())]))
+  }
+  let counter : CountingCursorExec = { rows: many, visited: 0, }
+  let cur_q : @exec.Query[UInt64] = @exec.Query::from_cursor(
+    "SELECT u FROM t",
+    [],
+    cur => @exec.FromCursor::from_cursor(cur, 0),
+  )
+  for fetch_case in [
+    #(run = () => ignore(@exec.fetch_one(counter, cur_q))),
+    #(run = () => ignore(@exec.fetch_opt(counter, cur_q))),
+  ] {
+    counter.visited = 0
+    let mut too_many = false
+    (fetch_case.run)() catch {
+      @exec.TooManyRows(count=2) => too_many = true
+      _ => ()
+    }
+    assert_true(too_many)
+    assert_eq(counter.visited, 2)
+  }
+
+  // 3. Error-polymorphic nested Session::with_tx with automatic SAVEPOINT
+  let mock = @exec.MockExecutor::new(dialect=Postgres)
+  let sess = @exec.Session::new(mock)
+  let outer_val : Int32 = sess.with_tx(
+    () => {
+      let inner_failed = try {
+        sess.with_tx(
+          () => {
+            ignore(sess.exec_sql("INSERT INTO t VALUES (1)"))
+            raise InsufficientFunds
+          },
+        )
+        false
+      } catch {
+        InsufficientFunds => true
+        _ => false
+      }
+      assert_true(inner_failed)
+      42
+    },
+  )
+  assert_eq(outer_val, 42)
+  let sqls = mock.history().map(r => r.sql)
+  assert_eq(
+    sqls,
+    [
+      "BEGIN",
+      "SAVEPOINT \"sylquel_sp_1\"",
+      "INSERT INTO t VALUES (1)",
+      "ROLLBACK TO SAVEPOINT \"sylquel_sp_1\"",
+      "RELEASE SAVEPOINT \"sylquel_sp_1\"",
+      "COMMIT",
+    ],
+  )
+}

@@ -1,0 +1,8 @@
+// Graft-only typed query DSL: exposes public NamedTuple/Tuple match types,
+// FromStruct[T], All[...], #graft.monomorph APIs, associated types, and using(Session).
+mbt_compat = "off"
+
+uses {
+  "graft-lang/std/tuple",
+  "graft-lang/x/tuple_ext",
+}

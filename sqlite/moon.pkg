@@ -1,0 +1,16 @@
+import {
+  "moonbitlang/core/encoding/utf8",
+  "graft-contrib/ffi",
+  "graft-contrib/ffi/c",
+  "graft-contrib/sylquel/ast",
+  "graft-contrib/sylquel/exec",
+}
+
+pkgtype(kind: "library")
+
+supported_targets = "native"
+
+options(
+  "native-stub": [ "stub.c" ],
+  link: { "native": { "cc-link-flags": "-lsqlite3" } },
+)

@@ -1,0 +1,62 @@
+///|
+/// Error raised when decoding a SQL value or row into a MoonBit type fails.
+#derive(Eq, Debug)
+pub(all) suberror DecodeError {
+  MissingColumn(name~ : String)
+  ColumnOutOfBounds(index~ : Int32, length~ : Int32)
+  TypeMismatch(column~ : String, expected~ : String, actual~ : String)
+  UnexpectedNull(column~ : String, expected~ : String)
+}
+
+///|
+fn decode_error_summary(err : DecodeError) -> #(
+  kind : String,
+  detail : String,
+) {
+  match err {
+    MissingColumn(name~) =>
+      #(kind = "decode error", detail = "missing column '\{name}'")
+    ColumnOutOfBounds(index~, length~) =>
+      #(
+        kind = "decode error",
+        detail = "column index \{index} out of bounds (length \{length})",
+      )
+    TypeMismatch(column~, expected~, actual~) =>
+      #(
+        kind = "decode error",
+        detail = "column '\{column}' expected \{expected}, got \{actual}",
+      )
+    UnexpectedNull(column~, expected~) =>
+      #(
+        kind = "decode error",
+        detail = "column '\{column}' was NULL (expected \{expected})",
+      )
+  }
+}
+
+///|
+pub impl Show for DecodeError with fn output(self, logger) {
+  let info = decode_error_summary(self)
+  logger.write_string("\{info.kind}: \{info.detail}")
+}
+
+///|
+/// Error raised during query execution or result decoding.
+#derive(Eq, Debug)
+pub(all) suberror ExecError {
+  Decode(DecodeError)
+  NotFound
+  TooManyRows(count~ : Int32)
+  Backend(message~ : String)
+}
+
+///|
+pub impl Show for ExecError with fn output(self, logger) {
+  match self {
+    Decode(e) => Show::output(e, logger)
+    NotFound => logger.write_string("exec error: expected 1 row, got 0")
+    TooManyRows(count~) =>
+      logger.write_string("exec error: expected 1 row, got \{count}")
+    Backend(message~) => logger.write_string("backend error: \{message}")
+  }
+}

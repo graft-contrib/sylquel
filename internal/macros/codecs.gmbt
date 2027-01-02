@@ -1,0 +1,395 @@
+///|
+/// Internal compile-time declaration elaborators for `sylquel/exec` and `sylquel/dsl`.
+/// Emits nominal MoonBit `pub impl`s and methods with zero runtime dependency on `graft`.
+
+///|
+fn fail_decl[T](msg : String, span : @elab.Span) -> T raise @elab.ElabFail {
+  raise @elab.ElabFail::Failed(
+    @elab.Diag::{
+      severity: Error,
+      message: msg,
+      span,
+      notes: [],
+      suggestions: [],
+    },
+  )
+}
+
+///|
+fn split_csv_entries(raw : String) -> Array[String] {
+  let stx = @elab.Syntax::from_raw(
+    raw,
+    span=@elab.Span::new(Empty, 0, raw.length()),
+  )
+  let out : Array[String] = []
+  for part in stx.split_top_level(",") {
+    let t = part.raw.trim().to_owned()
+    if !t.is_empty() {
+      out.push(t)
+    }
+  }
+  out
+}
+
+///|
+fn decl_csv_entries(site : @elab.DeclSite, macro_name : String) -> (
+  Array[String],
+  @elab.Span,
+) raise @elab.ElabFail {
+  match site {
+    ConstExpr(args~, raw_body~, span~, ..) => {
+      let entries = if !raw_body.is_empty() {
+        split_csv_entries(raw_body)
+      } else {
+        let out : Array[String] = []
+        for a in args {
+          let t = a.raw.trim().to_owned()
+          if !t.is_empty() {
+            out.push(t)
+          }
+        }
+        out
+      }
+      (entries, span)
+    }
+    Attr(args~, span~, ..) => (split_csv_entries(args.raw), span)
+    ConstTag(span~, ..) | ItemMacro(span~, ..) =>
+      fail_decl(
+        "sylquel internal macro \{macro_name} does not accept tagged strings or item macros",
+        span,
+      )
+  }
+}
+
+///|
+fn split_pair(entry : String, sep : String) -> #(
+  left : String,
+  right : String,
+)? {
+  let parts : Array[String] = []
+  for seg in entry.split(sep) {
+    parts.push(seg.trim().to_owned())
+  }
+  if parts.length() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+    None
+  } else {
+    Some(#(left = parts[0], right = parts[1]))
+  }
+}
+
+///|
+fn split_colon_parts(
+  entry : String,
+  expected : Int,
+  macro_name : String,
+  span : @elab.Span,
+) -> Array[String] raise @elab.ElabFail {
+  let parts : Array[String] = []
+  for seg in entry.split(":") {
+    parts.push(seg.trim().to_owned())
+  }
+  if parts.length() != expected {
+    fail_decl(
+      "\{macro_name} expected \{expected} ':'-separated fields, got '\{entry}'",
+      span,
+    )
+  }
+  parts
+}
+
+///|
+fn parse_int_token(
+  raw : String,
+  span : @elab.Span,
+) -> Int32 raise @elab.ElabFail {
+  match @elab.parse_signed_i32(raw) {
+    Some(n) => n
+    None => fail_decl("expected integer literal, got '\{raw}'", span)
+  }
+}
+
+///|
+const AST_PKG : String = "graft-contrib/sylquel/ast"
+
+///|
+const EXEC_PKG : String = "graft-contrib/sylquel/exec"
+
+///|
+fn ast_sym(name : String) -> @elab.Ident {
+  @elab.Ident::pkg(AST_PKG, name)
+}
+
+///|
+fn exec_sym(name : String) -> @elab.Ident {
+  @elab.Ident::pkg(EXEC_PKG, name)
+}
+
+///|
+fn type_syntax(raw : String) -> @elab.Syntax {
+  @elab.Syntax::from_raw(raw, kind=Type)
+}
+
+///|
+fn finish_items(items : Array[@elab.Quote], detail : String) -> @elab.DeclOut {
+  @elab.DeclOut::items(@elab.Quote::items(items), detail~)
+}
+
+///|
+/// Emits `pub impl FromRow for <T> with fn from_row(row) { row.decode_at(0) }`
+/// for each comma-separated scalar type listed in the macro body.
+#graft.decl_elab("sql_from_row_scalars")
+pub fn elab_sql_from_row_scalars(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (tys, span) = decl_csv_entries(site, "sql_from_row_scalars")
+  if tys.is_empty() {
+    fail_decl(
+      "sylquel internal macro sql_from_row_scalars requires at least one type",
+      span,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for ty in tys {
+    let ty_stx = type_syntax(ty)
+    items.push(
+      @graft.quote! {
+        pub impl FromRow for $ty_stx with fn from_row(row) {
+          row.decode_at(0)
+        }
+      },
+    )
+  }
+  finish_items(items, "sql_from_row_scalars(\{tys.length()})")
+}
+
+///|
+/// Emits `RowCursor for Row` scalar getter impls and `FromCursor` scalar impls
+/// from `Type:getter_suffix` entries (e.g. `Bool:bool, Int32:int, Int64:int64`).
+#graft.decl_elab("sql_cursor_scalars")
+pub fn elab_sql_cursor_scalars(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (entries, span) = decl_csv_entries(site, "sql_cursor_scalars")
+  if entries.is_empty() {
+    fail_decl(
+      "sylquel internal macro sql_cursor_scalars requires Type:suffix entries",
+      span,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    guard split_pair(entry, ":") is Some(pair) else {
+      fail_decl(
+        "sql_cursor_scalars expected 'Type:suffix', got '\{entry}'",
+        span,
+      )
+    }
+    let getter_id = @elab.Ident::raw("get_\{pair.right}")
+    let ty_stx = type_syntax(pair.left)
+    items.push(
+      @graft.quote! {
+        pub impl RowCursor for Row with fn $getter_id(self, index) {
+          self.decode_at(index)
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub impl FromCursor for $ty_stx with fn from_cursor(cur, idx) {
+          cur.$getter_id(idx)
+        }
+      },
+    )
+  }
+  finish_items(items, "sql_cursor_scalars(\{entries.length()})")
+}
+
+///|
+/// Emits `SqlKind`, `Filterable`, and `HavingAllowed` trait impls for SQL
+/// semantic kind phantom structs from `Type:rank:name:flags` entries, where
+/// `flags` is `fh` (Filterable + HavingAllowed), `h` (HavingAllowed), or `-`.
+#graft.decl_elab("sql_kind_impls")
+pub fn elab_sql_kind_impls(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (entries, span) = decl_csv_entries(site, "sql_kind_impls")
+  if entries.is_empty() {
+    fail_decl(
+      "sylquel internal macro sql_kind_impls requires Type:rank:name:flags entries",
+      span,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    let parts = split_colon_parts(entry, 4, "sql_kind_impls", span)
+    let ty_stx = type_syntax(parts[0])
+    let rank = parse_int_token(parts[1], span)
+    let label = @elab.Lit::str(parts[2])
+    let flags = parts[3]
+    if flags == "fh" {
+      items.push(
+        @graft.quote! {
+          pub impl Filterable for $ty_stx with fn is_filterable(_self) {
+            true
+          }
+        },
+      )
+    }
+    if flags == "fh" || flags == "h" {
+      items.push(
+        @graft.quote! {
+          pub impl HavingAllowed for $ty_stx with fn is_having_allowed(_self) {
+            true
+          }
+        },
+      )
+    }
+    items.push(
+      @graft.quote! {
+        pub impl SqlKind for $ty_stx with fn kind_rank(_self) {
+          $rank
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub impl SqlKind for $ty_stx with fn kind_name(_self) {
+          $label
+        }
+      },
+    )
+  }
+  finish_items(items, "sql_kind_impls(\{entries.length()})")
+}
+
+///|
+/// Emits `pub impl ToSql for <Type> with fn to_sql(self) { <Variant>(self) }`
+/// from `Type:Variant` entries.
+#graft.decl_elab("sql_to_sql_scalars")
+pub fn elab_sql_to_sql_scalars(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (entries, span) = decl_csv_entries(site, "sql_to_sql_scalars")
+  if entries.is_empty() {
+    fail_decl(
+      "sylquel internal macro sql_to_sql_scalars requires Type:Variant entries",
+      span,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    guard split_pair(entry, ":") is Some(pair) else {
+      fail_decl(
+        "sql_to_sql_scalars expected 'Type:Variant', got '\{entry}'",
+        span,
+      )
+    }
+    let ty_stx = type_syntax(pair.left)
+    let variant_id = @elab.Ident::raw(pair.right)
+    items.push(
+      @graft.quote! {
+        pub impl ToSql for $ty_stx with fn to_sql(self) {
+          $variant_id(self)
+        }
+      },
+    )
+  }
+  finish_items(items, "sql_to_sql_scalars(\{entries.length()})")
+}
+
+///|
+/// Emits `Query::{fetch_all,fetch_one,fetch_opt}`, `Session` forwarding methods
+/// (`fetch_all`, `fetch_one`, `fetch_opt`, `execute`, `find_by_pk`, `delete_by_pk`),
+/// and `Session` savepoint commands from `method:SQL_PREFIX` entries.
+#graft.decl_elab("sql_session_forwarders")
+pub fn elab_sql_session_forwarders(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (sp_entries, span) = decl_csv_entries(site, "sql_session_forwarders")
+  if sp_entries.is_empty() {
+    fail_decl(
+      "sylquel internal macro sql_session_forwarders requires method:SQL_PREFIX entries",
+      span,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  let stmt_ty = ast_sym("Statement")
+  for spec in [
+    (
+      "fetch_all",
+      "Array[R]",
+      "Executes this query on `db` and returns all decoded rows.",
+    ),
+    (
+      "fetch_one",
+      "R",
+      "Executes this query on `db` and expects exactly one row (short-circuiting after 2 rows).",
+    ),
+    (
+      "fetch_opt",
+      "R?",
+      "Executes this query on `db` and returns at most one row (short-circuiting after 2 rows).",
+    ),
+  ] {
+    let m_id = @elab.Ident::raw(spec.0)
+    let ret_ty = type_syntax(spec.1)
+    let doc = @elab.Quote::doc(spec.2)
+    items.push(
+      @graft.quote! {
+        $doc
+        pub fn[R] Query::$m_id(self : Query[R], db : &Executor) -> $ret_ty raise ExecError {
+          $m_id(db, self)
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub fn[R] Session::$m_id(self : Session, query : Query[R]) -> $ret_ty raise ExecError {
+          $m_id(self.inner, query)
+        }
+      },
+    )
+  }
+  items.push(
+    @graft.quote! {
+      pub fn Session::execute(self : Session, stmt : $stmt_ty) -> UInt64 raise ExecError {
+        execute(self.inner, stmt)
+      }
+    },
+  )
+  for pk_op in [("find_by_pk", "R?"), ("delete_by_pk", "UInt64")] {
+    let m_id = @elab.Ident::raw(pk_op.0)
+    let ret_ty = type_syntax(pk_op.1)
+    items.push(
+      @graft.quote! {
+        pub fn[R, Pk : ToSql] Session::$m_id(self : Session, meta : TableMeta[R, Pk], pk : Pk) -> $ret_ty raise ExecError {
+          $m_id(self.inner, meta, pk)
+        }
+      },
+    )
+  }
+  for entry in sp_entries {
+    guard split_pair(entry, ":") is Some(pair) else {
+      fail_decl(
+        "sql_session_forwarders expected 'method:PREFIX', got '\{entry}'",
+        span,
+      )
+    }
+    let m_id = @elab.Ident::raw(pair.left)
+    let prefix = @elab.Lit::str("\{pair.right} ")
+    items.push(
+      @graft.quote! {
+        pub fn Session::$m_id(self : Session, name : String) -> Unit raise ExecError {
+          let quoted = quote_savepoint_name(self.dialect(), name)
+          ignore(self.exec_sql($prefix + quoted))
+        }
+      },
+    )
+  }
+  finish_items(items, "sql_session_forwarders(\{sp_entries.length()})")
+}

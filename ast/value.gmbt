@@ -1,0 +1,33 @@
+///|
+/// Typed SQL runtime/parameter value supported across all dialects.
+#derive(Eq, Debug)
+pub(all) enum SqlValue {
+  Null
+  Bool(Bool)
+  Int32(Int32)
+  Int64(Int64)
+  UInt64(UInt64)
+  Float64(Double)
+  Text(String)
+  Bytes(Bytes)
+}
+
+///|
+fn sql_value_meta(v : SqlValue) -> #(type_name : String, is_null : Bool) {
+  match v {
+    Null => #(type_name = "NULL", is_null = true)
+    Bool(_) => #(type_name = "Bool", is_null = false)
+    Int32(_) => #(type_name = "Int32", is_null = false)
+    Int64(_) => #(type_name = "Int64", is_null = false)
+    UInt64(_) => #(type_name = "UInt64", is_null = false)
+    Float64(_) => #(type_name = "Float64", is_null = false)
+    Text(_) => #(type_name = "String", is_null = false)
+    Bytes(_) => #(type_name = "Bytes", is_null = false)
+  }
+}
+
+///|
+/// Returns a concise human-readable type name for diagnostics.
+pub fn SqlValue::type_name(self : SqlValue) -> String {
+  sql_value_meta(self).type_name
+}

@@ -1,0 +1,167 @@
+///|
+/// SQL join type.
+#derive(Eq, Debug)
+pub(all) enum JoinKind {
+  Inner
+  Left
+  Right
+  Full
+  Cross
+}
+
+///|
+/// A single projected expression in `SELECT` or `RETURNING`.
+#derive(Eq, Debug)
+pub(all) struct SelectItem {
+  expr : SqlExpr
+  alias_ : String?
+}
+
+///|
+/// Constructs a `SelectItem`.
+pub fn SelectItem::new(expr : SqlExpr, alias_? : String) -> SelectItem {
+  { expr, alias_, }
+}
+
+///|
+/// Table source in a `FROM` clause.
+#derive(Eq, Debug)
+pub(all) enum TableRef {
+  Table(schema~ : String?, name~ : String, alias_~ : String?)
+  Subquery(SelectStmt, alias_~ : String)
+  Joined(left~ : TableRef, kind~ : JoinKind, right~ : TableRef, on~ : SqlExpr?)
+}
+
+///|
+/// Common Table Expression (`WITH [RECURSIVE] name [(cols...)] AS (query)`).
+#derive(Eq, Debug)
+pub(all) struct Cte {
+  name : String
+  columns : Array[String]
+  query : SelectStmt
+  recursive : Bool
+}
+
+///|
+/// Set operation combining two `SELECT` statements.
+#derive(Eq, Debug)
+pub(all) enum SetOp {
+  Union
+  UnionAll
+  Intersect
+  Except
+}
+
+///|
+/// `SELECT` statement AST.
+#derive(Eq, Debug)
+pub(all) struct SelectStmt {
+  ctes : Array[Cte]
+  distinct : Bool
+  items : Array[SelectItem]
+  from : TableRef?
+  where_ : SqlExpr?
+  group_by : Array[SqlExpr]
+  having : SqlExpr?
+  order_by : Array[OrderItem]
+  limit : SqlExpr?
+  offset : SqlExpr?
+  set_ops : Array[(SetOp, SelectStmt)]
+}
+
+///|
+/// Constructs a minimal `SelectStmt`.
+pub fn SelectStmt::new(
+  items : Array[SelectItem],
+  ctes~ : Array[Cte] = [],
+  distinct~ : Bool = false,
+  from? : TableRef,
+  where_? : SqlExpr,
+  group_by~ : Array[SqlExpr] = [],
+  having? : SqlExpr,
+  order_by~ : Array[OrderItem] = [],
+  limit? : SqlExpr,
+  offset? : SqlExpr,
+  set_ops~ : Array[(SetOp, SelectStmt)] = [],
+) -> SelectStmt {
+  {
+    ctes,
+    distinct,
+    items,
+    from,
+    where_,
+    group_by,
+    having,
+    order_by,
+    limit,
+    offset,
+    set_ops,
+  }
+}
+
+///|
+/// `INSERT` statement AST.
+#derive(Eq, Debug)
+pub(all) struct InsertStmt {
+  table : TableRef
+  columns : Array[String]
+  values : Array[Array[SqlExpr]]
+  returning : Array[SelectItem]
+}
+
+///|
+/// `UPDATE` statement AST.
+#derive(Eq, Debug)
+pub(all) struct UpdateStmt {
+  table : TableRef
+  assignments : Array[(String, SqlExpr)]
+  where_ : SqlExpr?
+  returning : Array[SelectItem]
+}
+
+///|
+/// `DELETE` statement AST.
+#derive(Eq, Debug)
+pub(all) struct DeleteStmt {
+  table : TableRef
+  where_ : SqlExpr?
+  returning : Array[SelectItem]
+}
+
+///|
+/// Top-level SQL statement AST.
+#derive(Eq, Debug)
+pub(all) enum Statement {
+  Select(SelectStmt)
+  Insert(InsertStmt)
+  Update(UpdateStmt)
+  Delete(DeleteStmt)
+}
+
+///|
+fn join_kind_info(kind : JoinKind) -> #(
+  sql : String,
+  nullable_left : Bool,
+  nullable_right : Bool,
+) {
+  match kind {
+    Inner =>
+      #(sql = " INNER JOIN ", nullable_left = false, nullable_right = false)
+    Left => #(sql = " LEFT JOIN ", nullable_left = false, nullable_right = true)
+    Right =>
+      #(sql = " RIGHT JOIN ", nullable_left = true, nullable_right = false)
+    Full => #(sql = " FULL JOIN ", nullable_left = true, nullable_right = true)
+    Cross =>
+      #(sql = " CROSS JOIN ", nullable_left = false, nullable_right = false)
+  }
+}
+
+///|
+fn set_op_info(op : SetOp) -> #(sql : String, preserves_dups : Bool) {
+  match op {
+    Union => #(sql = " UNION ", preserves_dups = false)
+    UnionAll => #(sql = " UNION ALL ", preserves_dups = true)
+    Intersect => #(sql = " INTERSECT ", preserves_dups = false)
+    Except => #(sql = " EXCEPT ", preserves_dups = false)
+  }
+}

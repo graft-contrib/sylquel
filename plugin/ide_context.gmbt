@@ -1,0 +1,1200 @@
+///|
+/// Unified cursor classification shared between raw SQL (`sqlite`/`pg`/`mysql`/`sql`)
+/// and canonical `select! { ... }` DSL IDE handlers.
+priv enum IdeCursorCtx {
+  TableOrQuery(partial~ : String, replace_start~ : Int32, replace_end~ : Int32)
+  DotMember(
+    qualifier~ : String,
+    partial~ : String,
+    replace_start~ : Int32,
+    replace_end~ : Int32,
+  )
+  Param(
+    partial~ : String,
+    replace_start~ : Int32,
+    replace_end~ : Int32,
+    expected_ty~ : @elab.Ty?,
+  )
+  DslClause(partial~ : String, replace_start~ : Int32, replace_end~ : Int32)
+  Expr(
+    partial~ : String,
+    replace_start~ : Int32,
+    replace_end~ : Int32,
+    clause~ : String,
+    expected_ty~ : @elab.Ty?,
+  )
+}
+
+///|
+priv struct SqlFuncDoc {
+  name : String
+  signature : String
+  summary : String
+  is_agg : Bool
+}
+
+///|
+let sql_func_catalog : Array[SqlFuncDoc] = [
+  {
+    name: "COUNT",
+    signature: "COUNT(* | expr) -> Int64",
+    summary: "Counts matching rows (or non-NULL values of `expr`).",
+    is_agg: true,
+  },
+  {
+    name: "SUM",
+    signature: "SUM(expr : Numeric) -> Int64? | Double?",
+    summary: "Returns the sum of non-NULL numeric values (non-NULL with `GROUP BY` on non-null column).",
+    is_agg: true,
+  },
+  {
+    name: "AVG",
+    signature: "AVG(expr : Numeric) -> Double?",
+    summary: "Returns the arithmetic mean of non-NULL numeric values.",
+    is_agg: true,
+  },
+  {
+    name: "MIN",
+    signature: "MIN(expr : T) -> T?",
+    summary: "Returns the smallest non-NULL value in the group.",
+    is_agg: true,
+  },
+  {
+    name: "MAX",
+    signature: "MAX(expr : T) -> T?",
+    summary: "Returns the largest non-NULL value in the group.",
+    is_agg: true,
+  },
+  {
+    name: "GROUP_CONCAT",
+    signature: "GROUP_CONCAT(expr [, sep]) -> String?",
+    summary: "Concatenates non-NULL group values into a single string.",
+    is_agg: true,
+  },
+  {
+    name: "COALESCE",
+    signature: "COALESCE(a, b, ...) -> T",
+    summary: "Returns the first non-NULL argument; narrows nullable type when any argument is non-NULL.",
+    is_agg: false,
+  },
+  {
+    name: "IFNULL",
+    signature: "IFNULL(expr, fallback) -> T",
+    summary: "SQLite/MySQL two-argument null-coalescing function.",
+    is_agg: false,
+  },
+  {
+    name: "CAST",
+    signature: "CAST(expr AS type) -> T",
+    summary: "Converts `expr` to the target SQL type.",
+    is_agg: false,
+  },
+  {
+    name: "LOWER",
+    signature: "LOWER(s : String) -> String",
+    summary: "Converts ASCII characters in `s` to lowercase.",
+    is_agg: false,
+  },
+  {
+    name: "UPPER",
+    signature: "UPPER(s : String) -> String",
+    summary: "Converts ASCII characters in `s` to uppercase.",
+    is_agg: false,
+  },
+  {
+    name: "TRIM",
+    signature: "TRIM(s : String) -> String",
+    summary: "Removes leading and trailing whitespace.",
+    is_agg: false,
+  },
+  {
+    name: "SUBSTR",
+    signature: "SUBSTR(s : String, start [, len]) -> String",
+    summary: "Extracts a substring starting at 1-based position `start`.",
+    is_agg: false,
+  },
+  {
+    name: "REPLACE",
+    signature: "REPLACE(s, from, to) -> String",
+    summary: "Replaces all occurrences of `from` in `s` with `to`.",
+    is_agg: false,
+  },
+  {
+    name: "ROUND",
+    signature: "ROUND(x : Numeric [, digits]) -> Double",
+    summary: "Rounds a numeric value to the nearest integer or decimal precision.",
+    is_agg: false,
+  },
+  {
+    name: "ABS",
+    signature: "ABS(x : Numeric) -> Numeric",
+    summary: "Returns the absolute value of `x`.",
+    is_agg: false,
+  },
+]
+
+///|
+fn lookup_sql_func_doc(name : String) -> SqlFuncDoc? {
+  let up = upper_ascii_str(name)
+  for f in sql_func_catalog {
+    if f.name == up {
+      return Some(f)
+    }
+  }
+  None
+}
+
+///|
+fn lookup_sql_keyword_doc(word : String) -> (String, String)? {
+  match upper_ascii_str(word) {
+    "SELECT" => Some(("SELECT", "Projects columns or expressions."))
+    "DISTINCT" => Some(("DISTINCT", "Removes duplicate rows."))
+    "FROM" => Some(("FROM", "Source table(s), CTE(s), or subquery."))
+    "WHERE" => Some(("WHERE", "Filters rows before grouping (no aggregates)."))
+    "JOIN" | "INNER" =>
+      Some(("INNER JOIN", "Combines rows matching the `ON` predicate."))
+    "LEFT" =>
+      Some(("LEFT JOIN", "Preserves left rows; right columns lift to `T?`."))
+    "RIGHT" =>
+      Some(("RIGHT JOIN", "Preserves right rows; left columns lift to `T?`."))
+    "FULL" => Some(("FULL JOIN", "Preserves both sides; both lift to `T?`."))
+    "CROSS" => Some(("CROSS JOIN", "Cartesian product (no `ON` clause)."))
+    "OUTER" =>
+      Some(("OUTER JOIN", "Optional modifier for `LEFT`/`RIGHT`/`FULL`."))
+    "ON" => Some(("ON", "Join predicate across joined scopes."))
+    "AS" => Some(("AS", "Assigns an alias to a table, subquery, or column."))
+    "GROUP" => Some(("GROUP BY", "Partitions rows for aggregates."))
+    "BY" => Some(("BY", "Introduces `GROUP BY` or `ORDER BY` expressions."))
+    "HAVING" => Some(("HAVING", "Filters groups after aggregation."))
+    "ORDER" => Some(("ORDER BY", "Sorts result rows."))
+    "ASC" => Some(("ASC", "Ascending sort order (default)."))
+    "DESC" => Some(("DESC", "Descending sort order."))
+    "LIMIT" => Some(("LIMIT <Int64>", "Caps returned row count."))
+    "OFFSET" => Some(("OFFSET <Int64>", "Skips leading rows."))
+    "INSERT" => Some(("INSERT INTO", "Inserts rows into a table."))
+    "INTO" => Some(("INTO", "Target table for `INSERT INTO`."))
+    "VALUES" => Some(("VALUES (...)", "Row value tuples for `INSERT`."))
+    "UPDATE" => Some(("UPDATE", "Modifies existing rows in a table."))
+    "SET" => Some(("SET col = expr", "Assigns columns in `UPDATE`."))
+    "DELETE" => Some(("DELETE FROM", "Removes matching rows from a table."))
+    "RETURNING" =>
+      Some(("RETURNING", "Returns columns from affected DML rows."))
+    "WITH" => Some(("WITH cte AS (...)", "Defines Common Table Expressions."))
+    "UNION" => Some(("UNION", "Combines rows from two queries."))
+    "INTERSECT" => Some(("INTERSECT", "Rows common to two queries."))
+    "EXCEPT" => Some(("EXCEPT", "Rows in the first query but not the second."))
+    "AND" => Some(("AND", "Logical conjunction (`Bool`)."))
+    "OR" => Some(("OR", "Logical disjunction (`Bool`)."))
+    "NOT" => Some(("NOT", "Logical negation (`Bool`)."))
+    "IS" => Some(("IS [NOT] NULL", "Tests NULL equality."))
+    "NULL" => Some(("NULL", "Missing/unknown value (`None` in `T?`)."))
+    "IN" => Some(("IN (...)", "Membership test against list or subquery."))
+    "BETWEEN" => Some(("BETWEEN lo AND hi", "Inclusive range test."))
+    "LIKE" => Some(("LIKE", "Case-sensitive pattern match (`%`, `_`)."))
+    "ILIKE" => Some(("ILIKE", "Case-insensitive pattern match."))
+    "EXISTS" => Some(("EXISTS (...)", "True if subquery returns >= 1 row."))
+    "CASE" =>
+      Some(("CASE WHEN ... THEN ... ELSE ... END", "Conditional expression."))
+    "WHEN" => Some(("WHEN", "Branch condition in `CASE`."))
+    "THEN" => Some(("THEN", "Branch result in `CASE`."))
+    "ELSE" => Some(("ELSE", "Fallback branch in `CASE`."))
+    "END" => Some(("END", "Terminates a `CASE` expression."))
+    _ => None
+  }
+}
+
+///|
+let sql_completion_keywords : Array[(String, String)] = [
+  ("SELECT", "Project columns or expressions"),
+  ("DISTINCT", "Deduplicate result rows"),
+  ("FROM", "Source table or subquery"),
+  ("WHERE", "Filter rows before grouping"),
+  ("INNER JOIN", "Inner join two tables"),
+  ("LEFT JOIN", "Left outer join (right cols become T?)"),
+  ("RIGHT JOIN", "Right outer join (left cols become T?)"),
+  ("CROSS JOIN", "Cartesian join"),
+  ("ON", "Join predicate"),
+  ("AS", "Alias table or column"),
+  ("GROUP BY", "Group rows for aggregation"),
+  ("HAVING", "Filter aggregated groups"),
+  ("ORDER BY", "Sort output rows"),
+  ("ASC", "Ascending sort order"),
+  ("DESC", "Descending sort order"),
+  ("LIMIT", "Limit row count"),
+  ("OFFSET", "Skip leading rows"),
+  ("AND", "Logical AND"),
+  ("OR", "Logical OR"),
+  ("NOT", "Logical NOT"),
+  ("IS NULL", "Check NULL value"),
+  ("IS NOT NULL", "Check non-NULL value"),
+  ("IN", "Membership test"),
+  ("BETWEEN", "Inclusive range test"),
+  ("LIKE", "Pattern match"),
+  ("ILIKE", "Case-insensitive pattern match"),
+  ("RETURNING", "Return affected DML rows"),
+  ("CASE", "Conditional expression"),
+]
+
+///|
+let dsl_clause_catalog : Array[(String, String)] = [
+  ("distinct", "Remove duplicate rows (`SELECT DISTINCT`)"),
+  ("from", "Source table or sibling `const` query"),
+  ("inner_join", "Inner join source `on <expr>`"),
+  ("left_join", "Left outer join source `on <expr>` (nullable right)"),
+  ("right_join", "Right outer join source `on <expr>` (nullable left)"),
+  ("full_join", "Full outer join source `on <expr>` (both nullable)"),
+  ("cross_join", "Cross join source"),
+  ("select", "Projection block `select { alias: expr, ... }`"),
+  ("where", "Filter predicate (`where expr` or `where { p1, p2 }`)"),
+  ("group_by", "Grouping expressions"),
+  ("having", "Post-aggregation filter predicate"),
+  ("order_by", "Sort expressions (`asc` / `desc`)"),
+  ("limit", "Maximum rows returned (`Int64`)"),
+  ("offset", "Rows to skip (`Int64`)"),
+]
+
+///|
+fn is_table_intro_kw(upper_word : String) -> Bool {
+  match upper_word {
+    "FROM" | "JOIN" | "INTO" | "UPDATE" => true
+    _ => false
+  }
+}
+
+///|
+fn infer_col_ty_at(
+  src_toks : Array[(String, String, Int32, Int32)],
+  col_idx : Int32,
+  aliases : Map[String, AliasBinding],
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+) -> @elab.Ty? {
+  if col_idx < 0 || col_idx >= src_toks.length() {
+    return None
+  }
+  if src_toks[col_idx].0 != "ident" {
+    return None
+  }
+  let col = src_toks[col_idx].1
+  if col_idx >= 2 &&
+    src_toks[col_idx - 1].1 == "." &&
+    src_toks[col_idx - 2].0 == "ident" {
+    let al = lower_ascii_str(src_toks[col_idx - 2].1)
+    if aliases.get(al) is Some(binding) {
+      if lookup_col_on_binding(binding, col, tables~, queries~) is Some(
+        (_, ty)
+      ) {
+        return Some(strip_opt_ty(ty))
+      }
+    }
+  }
+  if lookup_unqualified_col(aliases, col, [], None, tables~, queries~) is Some(
+    (_, ty, _)
+  ) {
+    return Some(strip_opt_ty(ty))
+  }
+  None
+}
+
+///|
+fn infer_insert_values_col_ty(
+  src_toks : Array[(String, String, Int32, Int32)],
+  values_idx : Int32,
+  arg_idx : Int32,
+  aliases : Map[String, AliasBinding],
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+) -> @elab.Ty? {
+  if values_idx < 2 || src_toks[values_idx - 1].1 != ")" {
+    return None
+  }
+  let mut j = values_idx - 2
+  let mut depth : Int32 = 1
+  let cols_rev : Array[String] = []
+  while j >= 0 && depth > 0 {
+    let (tag, txt, _, _) = src_toks[j]
+    if txt == ")" {
+      depth += 1
+    } else if txt == "(" {
+      depth -= 1
+    } else if depth == 1 && tag == "ident" {
+      cols_rev.push(txt)
+    }
+    j -= 1
+  }
+  if depth != 0 {
+    return None
+  }
+  let total = cols_rev.length()
+  if arg_idx < 0 || arg_idx >= total {
+    return None
+  }
+  let col_name = cols_rev[total - 1 - arg_idx]
+  match lookup_unqualified_col(aliases, col_name, [], None, tables~, queries~) {
+    Some((_, ty, _)) => Some(strip_opt_ty(ty))
+    None => None
+  }
+}
+
+///|
+fn infer_cmp_expected_ty_before(
+  src_toks : Array[(
+    String,
+    String,
+    Int32,
+    Int32,
+  )], // (kind_tag, text, start, end)
+  idx : Int32,
+  aliases : Map[String, AliasBinding],
+  tables~ : Map[String, TableSchema] = Map([]),
+  queries~ : Map[String, ConstQueryInfo] = Map([]),
+) -> @elab.Ty? {
+  if idx < 1 {
+    return None
+  }
+  let op = src_toks[idx - 1].1
+  let up_op = upper_ascii_str(op)
+  if up_op == "LIMIT" || up_op == "OFFSET" {
+    return Some(@elab.Ty::Prim(Int64))
+  }
+  if up_op == "LIKE" || up_op == "ILIKE" {
+    return Some(@elab.Ty::Prim(String))
+  }
+  if up_op == "BETWEEN" {
+    let col_idx = if idx >= 3 && upper_ascii_str(src_toks[idx - 2].1) == "NOT" {
+      idx - 3
+    } else {
+      idx - 2
+    }
+    return infer_col_ty_at(src_toks, col_idx, aliases, tables, queries)
+  }
+  // `col [NOT] BETWEEN lo AND :hi`
+  if up_op == "AND" && idx >= 4 {
+    let bidx = idx - 3
+    if src_toks[bidx].0 == "ident" &&
+      upper_ascii_str(src_toks[bidx].1) == "BETWEEN" {
+      let col_idx = if bidx >= 2 &&
+        upper_ascii_str(src_toks[bidx - 1].1) == "NOT" {
+        bidx - 2
+      } else {
+        bidx - 1
+      }
+      return infer_col_ty_at(src_toks, col_idx, aliases, tables, queries)
+    }
+  }
+  // `col [NOT] IN (:a, :b)` or `INSERT INTO tbl (c0, c1) VALUES (:a, :b)`
+  if op == "(" || op == "," {
+    let mut j = idx - 1
+    let mut depth : Int32 = 0
+    let mut commas : Int32 = 0
+    while j >= 0 {
+      let txt = src_toks[j].1
+      if txt == ")" {
+        depth += 1
+      } else if txt == "(" {
+        if depth == 0 {
+          if j >= 1 && src_toks[j - 1].0 == "ident" {
+            let head_up = upper_ascii_str(src_toks[j - 1].1)
+            if head_up == "IN" {
+              let col_idx = if j >= 3 &&
+                upper_ascii_str(src_toks[j - 2].1) == "NOT" {
+                j - 3
+              } else {
+                j - 2
+              }
+              return infer_col_ty_at(
+                src_toks,
+                col_idx,
+                aliases,
+                tables,
+                queries,
+              )
+            }
+            if head_up == "VALUES" {
+              return infer_insert_values_col_ty(
+                src_toks,
+                j - 1,
+                commas,
+                aliases,
+                tables,
+                queries,
+              )
+            }
+          }
+          break
+        }
+        depth -= 1
+      } else if txt == "," && depth == 0 {
+        commas += 1
+      }
+      j -= 1
+    }
+    return None
+  }
+  let is_cmp = op == "=" ||
+    op == "==" ||
+    op == "!=" ||
+    op == "<>" ||
+    op == "<" ||
+    op == "<=" ||
+    op == ">" ||
+    op == ">="
+  if !is_cmp || idx < 2 {
+    return None
+  }
+  infer_col_ty_at(src_toks, idx - 2, aliases, tables, queries)
+}
+
+///|
+fn types_compatible_for_rank(
+  candidate_ty : @elab.Ty,
+  expected_ty : @elab.Ty?,
+) -> Bool {
+  guard expected_ty is Some(exp) else { return false }
+  strip_opt_ty(candidate_ty) == strip_opt_ty(exp)
+}
+
+///|
+fn is_sql_alias_terminator(up : String) -> Bool {
+  match up {
+    "ON"
+    | "USING"
+    | "WHERE"
+    | "GROUP"
+    | "HAVING"
+    | "ORDER"
+    | "LIMIT"
+    | "OFFSET"
+    | "UNION"
+    | "INTERSECT"
+    | "EXCEPT"
+    | "SET"
+    | "VALUES"
+    | "RETURNING"
+    | "JOIN"
+    | "INNER"
+    | "LEFT"
+    | "RIGHT"
+    | "FULL"
+    | "CROSS"
+    | "OUTER"
+    | "NATURAL"
+    | "SELECT"
+    | "FROM"
+    | "INTO"
+    | "UPDATE"
+    | "DELETE"
+    | "INSERT"
+    | "WITH"
+    | "AND"
+    | "OR"
+    | "WHEN"
+    | "THEN"
+    | "ELSE"
+    | "END" => true
+    _ => false
+  }
+}
+
+///|
+fn collect_sql_aliases_for_ide(
+  full_sql : String,
+  parts : Array[@elab.TextPart],
+  arg_names : Array[String],
+  flat_toks : Array[(String, String, Int32, Int32)],
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+) -> Map[String, AliasBinding] {
+  let out : Map[String, AliasBinding] = Map([])
+  // Prefer strict `@ast.parse_statement` when the SQL is currently valid
+  // (gives full CTE, nested subquery, and join-nullability precision).
+  if (Some(@ast.parse_statement(full_sql)) catch {
+    _ => None
+  }) is Some(stmt) {
+    let strict_aliases = collect_stmt_aliases(stmt, tables)
+    for k, v in strict_aliases {
+      out[k] = v
+    }
+    bind_subquery_aliases(parts, arg_names, queries, out)
+    return out
+  }
+  // Fallback: fault-tolerant private token scan preserving LEFT/RIGHT/FULL
+  // join nullability, comma joins, and subquery aliases on incomplete SQL.
+  let n = flat_toks.length()
+  let mut i : Int32 = 0
+  let mut pending_join = ""
+  let mut in_from_list = false
+  let mut expect_source = false
+  let mut right_nullable = false
+  let prev_keys : Array[String] = []
+  while i < n {
+    let (tag, txt, _, _) = flat_toks[i]
+    if tag == "punct" && txt == "," && in_from_list {
+      expect_source = true
+      right_nullable = false
+      i += 1
+      continue
+    }
+    if expect_source {
+      if tag == "punct" && txt == "(" {
+        let mut j = i + 1
+        let mut depth : Int32 = 1
+        let mut inner_ident = ""
+        let mut inner_count : Int32 = 0
+        while j < n && depth > 0 {
+          let (tj, tx, _, _) = flat_toks[j]
+          if tx == "(" {
+            depth += 1
+          } else if tx == ")" {
+            depth -= 1
+            if depth == 0 {
+              break
+            }
+          } else if depth == 1 {
+            inner_count += 1
+            if tj == "ident" {
+              inner_ident = tx
+            }
+          }
+          j += 1
+        }
+        if j < n && flat_toks[j].1 == ")" {
+          let mut ai = j + 1
+          let mut alias_name = ""
+          if ai < n && flat_toks[ai].0 == "ident" {
+            let next_txt = flat_toks[ai].1
+            let next_up = upper_ascii_str(next_txt)
+            if next_up == "AS" && ai + 1 < n && flat_toks[ai + 1].0 == "ident" {
+              alias_name = flat_toks[ai + 1].1
+              ai += 2
+            } else if !is_sql_alias_terminator(next_up) {
+              alias_name = next_txt
+              ai += 1
+            }
+          }
+          if !alias_name.is_empty() {
+            let al_key = lower_ascii_str(alias_name)
+            let qmeta = if inner_count == 1 && !inner_ident.is_empty() {
+              queries.get(inner_ident)
+            } else {
+              None
+            }
+            out[al_key] = {
+              table_name: if qmeta is Some(qm) { qm.name } else { alias_name },
+              schema: None,
+              subquery_meta: qmeta,
+              nullable: right_nullable,
+            }
+            prev_keys.push(al_key)
+          }
+          expect_source = false
+          right_nullable = false
+          i = ai
+          continue
+        }
+        expect_source = false
+        right_nullable = false
+        i += 1
+        continue
+      }
+      if tag == "ident" {
+        let t2_lower = lower_ascii_str(txt)
+        let t2_up = upper_ascii_str(txt)
+        if !is_sql_alias_terminator(t2_up) {
+          let binding_opt : AliasBinding? = match tables.get(t2_lower) {
+            Some(schema) =>
+              Some(
+                {
+                  table_name: txt,
+                  schema: Some(schema),
+                  subquery_meta: None,
+                  nullable: right_nullable,
+                },
+              )
+            None =>
+              match queries.get(txt) {
+                Some(qmeta) =>
+                  Some(
+                    {
+                      table_name: txt,
+                      schema: None,
+                      subquery_meta: Some(qmeta),
+                      nullable: right_nullable,
+                    },
+                  )
+                None => None
+              }
+          }
+          expect_source = false
+          right_nullable = false
+          if binding_opt is Some(binding) {
+            out[t2_lower] = binding
+            prev_keys.push(t2_lower)
+            if i + 1 < n && flat_toks[i + 1].0 == "ident" {
+              let next_txt = flat_toks[i + 1].1
+              let next_up = upper_ascii_str(next_txt)
+              if next_up == "AS" && i + 2 < n && flat_toks[i + 2].0 == "ident" {
+                let al_key = lower_ascii_str(flat_toks[i + 2].1)
+                out[al_key] = binding
+                prev_keys.push(al_key)
+                i += 3
+                continue
+              } else if !is_sql_alias_terminator(next_up) {
+                let al_key = lower_ascii_str(next_txt)
+                out[al_key] = binding
+                prev_keys.push(al_key)
+                i += 2
+                continue
+              }
+            }
+            i += 1
+            continue
+          }
+        }
+      }
+      expect_source = false
+      right_nullable = false
+      if tag != "ident" {
+        i += 1
+        continue
+      }
+    }
+    if tag != "ident" {
+      if txt == ";" {
+        in_from_list = false
+      }
+      i += 1
+      continue
+    }
+    let up = upper_ascii_str(txt)
+    if up == "LEFT" || up == "RIGHT" || up == "FULL" {
+      pending_join = up
+      i += 1
+      continue
+    }
+    if up == "INNER" || up == "CROSS" || up == "OUTER" || up == "NATURAL" {
+      i += 1
+      continue
+    }
+    let is_tbl_intro = up == "FROM" ||
+      up == "JOIN" ||
+      up == "INTO" ||
+      up == "UPDATE"
+    if !is_tbl_intro {
+      pending_join = ""
+      if up == "WHERE" ||
+        up == "GROUP" ||
+        up == "HAVING" ||
+        up == "ORDER" ||
+        up == "LIMIT" ||
+        up == "OFFSET" ||
+        up == "UNION" ||
+        up == "INTERSECT" ||
+        up == "EXCEPT" ||
+        up == "SET" ||
+        up == "VALUES" ||
+        up == "RETURNING" ||
+        up == "SELECT" {
+        in_from_list = false
+      }
+      i += 1
+      continue
+    }
+    if up == "FROM" {
+      in_from_list = true
+    } else if up == "JOIN" {
+      in_from_list = false
+    }
+    right_nullable = up == "JOIN" &&
+      (pending_join == "LEFT" || pending_join == "FULL")
+    let left_nullable = up == "JOIN" &&
+      (pending_join == "RIGHT" || pending_join == "FULL")
+    pending_join = ""
+    if left_nullable {
+      for pk in prev_keys {
+        if out.get(pk) is Some(pb) {
+          out[pk] = { ..pb, nullable: true, }
+        }
+      }
+    }
+    expect_source = true
+    i += 1
+  }
+  bind_subquery_aliases(parts, arg_names, queries, out)
+  out
+}
+
+///|
+fn tok_cursor_priority(tag : String, text : String) -> Int32 {
+  if tag == "colon" || (tag == "punct" && text == ".") {
+    3
+  } else if tag == "param" || tag == "ident" { 2 } else { 1 }
+}
+
+///|
+fn classify_sql_cursor(
+  full_sql : String,
+  parts : Array[@elab.TextPart],
+  arg_names : Array[String],
+  cursor : Int32,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+) -> (
+  IdeCursorCtx,
+  Map[String, AliasBinding],
+  Array[String],
+  Array[(String, String, Int32, Int32)],
+) {
+  let flat_toks = plugin_toks_to_flat(full_sql, lex_sql_plugin_tokens(full_sql))
+  let aliases = collect_sql_aliases_for_ide(
+    full_sql,
+    parts,
+    arg_names,
+    flat_toks,
+    tables,
+    queries,
+  )
+  let params : Array[String] = []
+  for t in flat_toks {
+    if t.0 == "param" && !params.contains(t.1) {
+      params.push(t.1)
+    }
+  }
+  let n = flat_toks.length()
+  // Determine token index touching/immediately preceding `cursor` (preferring
+  // `.`, `:`, `param`, and `ident` over adjacent punctuation like `,` or `)`).
+  let mut active_idx : Int32 = -1
+  let mut active_prio : Int32 = -1
+  let mut prev_idx : Int32 = -1
+  for i in 0..<n {
+    let (tag, txt, ts, te) = flat_toks[i]
+    if ts <= cursor && cursor <= te {
+      let prio = tok_cursor_priority(tag, txt)
+      if active_idx < 0 || prio >= active_prio {
+        active_idx = i
+        active_prio = prio
+        prev_idx = i - 1
+      }
+    } else if te <= cursor && active_idx < 0 {
+      prev_idx = i
+    }
+  }
+  // Track most recent SQL clause keyword before cursor
+  let mut clause = "SELECT"
+  let limit_i = if active_idx >= 0 { active_idx } else { prev_idx + 1 }
+  for i in 0..<limit_i {
+    if flat_toks[i].0 == "ident" {
+      let up = upper_ascii_str(flat_toks[i].1)
+      match up {
+        "SELECT"
+        | "FROM"
+        | "JOIN"
+        | "WHERE"
+        | "ON"
+        | "GROUP"
+        | "HAVING"
+        | "ORDER"
+        | "LIMIT"
+        | "OFFSET"
+        | "SET"
+        | "VALUES"
+        | "RETURNING"
+        | "INTO"
+        | "UPDATE" => clause = up
+        _ => ()
+      }
+    }
+  }
+  // NamedParam or ColonHole at/before cursor
+  if active_idx >= 0 {
+    let (tag, txt, ts, te) = flat_toks[active_idx]
+    if tag == "colon" {
+      let exp = infer_cmp_expected_ty_before(
+        flat_toks,
+        active_idx,
+        aliases,
+        tables~,
+        queries~,
+      )
+      return (
+        Param(partial="", replace_start=te, replace_end=te, expected_ty=exp),
+        aliases,
+        params,
+        flat_toks,
+      )
+    }
+    if tag == "param" {
+      let exp = infer_cmp_expected_ty_before(
+        flat_toks,
+        active_idx,
+        aliases,
+        tables~,
+        queries~,
+      )
+      return (
+        Param(
+          partial=txt,
+          replace_start=ts + 1,
+          replace_end=te,
+          expected_ty=exp,
+        ),
+        aliases,
+        params,
+        flat_toks,
+      )
+    }
+  } else if prev_idx >= 0 && flat_toks[prev_idx].0 == "colon" {
+    let exp = infer_cmp_expected_ty_before(
+      flat_toks,
+      prev_idx,
+      aliases,
+      tables~,
+      queries~,
+    )
+    return (
+      Param(
+        partial="",
+        replace_start=cursor,
+        replace_end=cursor,
+        expected_ty=exp,
+      ),
+      aliases,
+      params,
+      flat_toks,
+    )
+  }
+  // DotMember: `<alias>.|` or `<alias>.<partial>|`
+  if active_idx >= 0 {
+    let (tag, txt, ts, te) = flat_toks[active_idx]
+    if tag == "punct" &&
+      txt == "." &&
+      active_idx >= 1 &&
+      flat_toks[active_idx - 1].0 == "ident" {
+      let member = #(
+        qualifier = flat_toks[active_idx - 1].1,
+        replace_start = te,
+        replace_end = te,
+      )
+      return (
+        DotMember(
+          qualifier=member.qualifier,
+          partial="",
+          replace_start=member.replace_start,
+          replace_end=member.replace_end,
+        ),
+        aliases,
+        params,
+        flat_toks,
+      )
+    }
+    if tag == "ident" &&
+      active_idx >= 2 &&
+      flat_toks[active_idx - 1].1 == "." &&
+      flat_toks[active_idx - 2].0 == "ident" {
+      return (
+        DotMember(
+          qualifier=flat_toks[active_idx - 2].1,
+          partial=txt,
+          replace_start=ts,
+          replace_end=te,
+        ),
+        aliases,
+        params,
+        flat_toks,
+      )
+    }
+  } else if prev_idx >= 1 &&
+    flat_toks[prev_idx].1 == "." &&
+    flat_toks[prev_idx - 1].0 == "ident" {
+    return (
+      DotMember(
+        qualifier=flat_toks[prev_idx - 1].1,
+        partial="",
+        replace_start=cursor,
+        replace_end=cursor,
+      ),
+      aliases,
+      params,
+      flat_toks,
+    )
+  }
+  // TableOrQuery: after FROM / JOIN / INTO / UPDATE (or partial ident right after them)
+  let prev_is_tbl_kw = prev_idx >= 0 &&
+    flat_toks[prev_idx].0 == "ident" &&
+    is_table_intro_kw(upper_ascii_str(flat_toks[prev_idx].1))
+  if active_idx >= 0 && flat_toks[active_idx].0 == "ident" {
+    let (_, txt, ts, te) = flat_toks[active_idx]
+    if prev_is_tbl_kw {
+      return (
+        TableOrQuery(partial=txt, replace_start=ts, replace_end=te),
+        aliases,
+        params,
+        flat_toks,
+      )
+    }
+    let exp = infer_cmp_expected_ty_before(
+      flat_toks,
+      active_idx,
+      aliases,
+      tables~,
+      queries~,
+    )
+    return (
+      Expr(
+        partial=txt,
+        replace_start=ts,
+        replace_end=te,
+        clause~,
+        expected_ty=exp,
+      ),
+      aliases,
+      params,
+      flat_toks,
+    )
+  }
+  if prev_is_tbl_kw {
+    return (
+      TableOrQuery(partial="", replace_start=cursor, replace_end=cursor),
+      aliases,
+      params,
+      flat_toks,
+    )
+  }
+  // Default Expr context (with expected type from surrounding comparison/LIMIT)
+  let exp = if prev_idx >= 0 {
+    infer_cmp_expected_ty_before(
+      flat_toks,
+      prev_idx + 1,
+      aliases,
+      tables~,
+      queries~,
+    )
+  } else {
+    None
+  }
+  (
+    Expr(
+      partial="",
+      replace_start=cursor,
+      replace_end=cursor,
+      clause~,
+      expected_ty=exp,
+    ),
+    aliases,
+    params,
+    flat_toks,
+  )
+}
+
+///|
+fn classify_dsl_cursor(
+  parsed : DslParsedTolerant,
+  cursor : Int32,
+  tables~ : Map[String, TableSchema] = Map([]),
+  queries~ : Map[String, ConstQueryInfo] = Map([]),
+) -> IdeCursorCtx {
+  let toks = parsed.tokens
+  let n = toks.length()
+  let flat_toks : Array[(String, String, Int32, Int32)] = []
+  let mut active_idx : Int32 = -1
+  let mut active_prio : Int32 = -1
+  let mut prev_idx : Int32 = -1
+  for i in 0..<n {
+    let t = toks[i]
+    let tag = match t.kind {
+      Ident => "ident"
+      NamedParam => "param"
+      ColonHole => "colon"
+      Dot => "punct"
+      Str => "str"
+      Number => "num"
+      _ => "punct"
+    }
+    flat_toks.push((tag, t.text, t.start, t.end))
+    if t.start <= cursor && cursor <= t.end {
+      let prio = tok_cursor_priority(tag, t.text)
+      if active_idx < 0 || prio >= active_prio {
+        active_idx = i
+        active_prio = prio
+        prev_idx = i - 1
+      }
+    } else if t.end <= cursor && active_idx < 0 {
+      prev_idx = i
+    }
+  }
+  // Find enclosing clause span
+  let mut active_clause : DslClauseSpan? = None
+  for c in parsed.clauses {
+    if c.kw_start <= cursor && cursor <= c.body_end {
+      active_clause = Some(c)
+      break
+    }
+    if c.in_braces && c.body_start <= cursor && cursor <= c.body_end {
+      active_clause = Some(c)
+      break
+    }
+  }
+  // If no clause covers cursor, offer top-level DSL clause keywords
+  guard active_clause is Some(cl) else {
+    if active_idx >= 0 && toks[active_idx].kind is Ident {
+      return DslClause(
+        partial=toks[active_idx].text,
+        replace_start=toks[active_idx].start,
+        replace_end=toks[active_idx].end,
+      )
+    }
+    return DslClause(partial="", replace_start=cursor, replace_end=cursor)
+  }
+  if cursor <= cl.kw_end {
+    return DslClause(
+      partial=cl.kw,
+      replace_start=cl.kw_start,
+      replace_end=cl.kw_end,
+    )
+  }
+  // NamedParam / ColonHole
+  if active_idx >= 0 {
+    let t = toks[active_idx]
+    if t.kind is ColonHole {
+      let exp = infer_cmp_expected_ty_before(
+        flat_toks,
+        active_idx,
+        parsed.aliases,
+        tables~,
+        queries~,
+      )
+      return Param(
+        partial="",
+        replace_start=t.end,
+        replace_end=t.end,
+        expected_ty=exp,
+      )
+    }
+    if t.kind is NamedParam {
+      let exp = infer_cmp_expected_ty_before(
+        flat_toks,
+        active_idx,
+        parsed.aliases,
+        tables~,
+        queries~,
+      )
+      return Param(
+        partial=t.text,
+        replace_start=t.start + 1,
+        replace_end=t.end,
+        expected_ty=exp,
+      )
+    }
+  } else if prev_idx >= 0 && toks[prev_idx].kind is ColonHole {
+    let exp = infer_cmp_expected_ty_before(
+      flat_toks,
+      prev_idx,
+      parsed.aliases,
+      tables~,
+      queries~,
+    )
+    return Param(
+      partial="",
+      replace_start=cursor,
+      replace_end=cursor,
+      expected_ty=exp,
+    )
+  }
+  // DotMember `<alias>.|` or `<alias>.<partial>|`
+  if active_idx >= 0 {
+    let t = toks[active_idx]
+    if t.kind is Dot && active_idx >= 1 && toks[active_idx - 1].kind is Ident {
+      return DotMember(
+        qualifier=toks[active_idx - 1].text,
+        partial="",
+        replace_start=t.end,
+        replace_end=t.end,
+      )
+    }
+    if t.kind is Ident &&
+      active_idx >= 2 &&
+      toks[active_idx - 1].kind is Dot &&
+      toks[active_idx - 2].kind is Ident {
+      return DotMember(
+        qualifier=toks[active_idx - 2].text,
+        partial=t.text,
+        replace_start=t.start,
+        replace_end=t.end,
+      )
+    }
+  } else if prev_idx >= 1 &&
+    toks[prev_idx].kind is Dot &&
+    toks[prev_idx - 1].kind is Ident {
+    return DotMember(
+      qualifier=toks[prev_idx - 1].text,
+      partial="",
+      replace_start=cursor,
+      replace_end=cursor,
+    )
+  }
+  // `from` / `*join` before `on` -> TableOrQuery
+  let is_from_like = cl.kw == "from" ||
+    cl.kw == "join" ||
+    cl.kw == "inner_join" ||
+    cl.kw == "left_join" ||
+    cl.kw == "right_join" ||
+    cl.kw == "full_join" ||
+    cl.kw == "cross_join"
+  if is_from_like {
+    let mut saw_on = false
+    for i in 0..<(if active_idx >= 0 { active_idx } else { prev_idx + 1 }) {
+      if toks[i].start >= cl.kw_end &&
+        toks[i].kind is Ident &&
+        lower_ascii_str(toks[i].text) == "on" {
+        saw_on = true
+        break
+      }
+    }
+    if !saw_on {
+      if active_idx >= 0 && toks[active_idx].kind is Ident {
+        return TableOrQuery(
+          partial=toks[active_idx].text,
+          replace_start=toks[active_idx].start,
+          replace_end=toks[active_idx].end,
+        )
+      }
+      return TableOrQuery(partial="", replace_start=cursor, replace_end=cursor)
+    }
+  }
+  let exp = if active_idx >= 0 {
+    infer_cmp_expected_ty_before(
+      flat_toks,
+      active_idx,
+      parsed.aliases,
+      tables~,
+      queries~,
+    )
+  } else if prev_idx >= 0 {
+    infer_cmp_expected_ty_before(
+      flat_toks,
+      prev_idx + 1,
+      parsed.aliases,
+      tables~,
+      queries~,
+    )
+  } else {
+    None
+  }
+  let clause_up = upper_ascii_str(cl.kw)
+  if active_idx >= 0 && toks[active_idx].kind is Ident {
+    return Expr(
+      partial=toks[active_idx].text,
+      replace_start=toks[active_idx].start,
+      replace_end=toks[active_idx].end,
+      clause=clause_up,
+      expected_ty=exp,
+    )
+  }
+  Expr(
+    partial="",
+    replace_start=cursor,
+    replace_end=cursor,
+    clause=clause_up,
+    expected_ty=exp,
+  )
+}

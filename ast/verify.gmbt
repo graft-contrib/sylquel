@@ -1,0 +1,442 @@
+///|
+/// Compile-time or pre-execution SQL semantic error.
+#derive(Eq, Debug)
+pub suberror SqlSemanticError {
+  AggInWhere(func~ : String)
+  NestedAgg(outer~ : String, inner~ : String)
+  UngroupedColumn(col~ : String)
+  SubqueryCardinality(detail~ : String)
+  EmptySelect
+  EmptyUpdateSet
+  EmptyInsertValues
+  InsertArityMismatch(columns~ : Int32, values~ : Int32)
+}
+
+///|
+pub impl Show for SqlSemanticError with fn output(self, logger) {
+  match self {
+    AggInWhere(func~) =>
+      logger.write_string(
+        "aggregate function '\{func}' is not allowed in WHERE or JOIN ON",
+      )
+    NestedAgg(outer~, inner~) =>
+      logger.write_string(
+        "nested aggregate function '\{outer}(\{inner}(...))' is not allowed",
+      )
+    UngroupedColumn(col~) =>
+      logger.write_string(
+        "column '\{col}' must appear in GROUP BY or be used in an aggregate function",
+      )
+    SubqueryCardinality(detail~) =>
+      logger.write_string("subquery cardinality error: \{detail}")
+    EmptySelect => logger.write_string("SELECT projection list cannot be empty")
+    EmptyUpdateSet => logger.write_string("UPDATE SET clause cannot be empty")
+    EmptyInsertValues => logger.write_string("INSERT VALUES cannot be empty")
+    InsertArityMismatch(columns~, values~) =>
+      logger.write_string(
+        "INSERT column count (\{columns}) does not match value count (\{values})",
+      )
+  }
+}
+
+///|
+/// Returns `true` when `name` is a standard SQL aggregate function (case-insensitive).
+pub fn is_aggregate_func(name : String) -> Bool {
+  match upper_ascii(name) {
+    "COUNT"
+    | "SUM"
+    | "AVG"
+    | "MIN"
+    | "MAX"
+    | "BOOL_AND"
+    | "BOOL_OR"
+    | "ARRAY_AGG"
+    | "STRING_AGG"
+    | "GROUP_CONCAT"
+    | "JSON_AGG"
+    | "EVERY" => true
+    _ => false
+  }
+}
+
+///|
+fn expr_contains_agg(expr : SqlExpr) -> Bool {
+  match expr {
+    Func(name~, args~, ..) =>
+      if is_aggregate_func(name) {
+        true
+      } else {
+        args.iter().any(expr_contains_agg)
+      }
+    Window(..) => false
+    Subquery(_) | Exists(_, ..) | InSubquery(_, _, ..) => false
+    Unary(_, inner) => expr_contains_agg(inner)
+    Binary(l, _, r) => expr_contains_agg(l) || expr_contains_agg(r)
+    IsNull(inner, ..) => expr_contains_agg(inner)
+    InList(inner, items, ..) =>
+      expr_contains_agg(inner) || items.iter().any(expr_contains_agg)
+    Between(x, lo, hi, ..) =>
+      expr_contains_agg(x) || expr_contains_agg(lo) || expr_contains_agg(hi)
+    Like(l, r, ..) => expr_contains_agg(l) || expr_contains_agg(r)
+    Case(operand~, branches~, else_~) => {
+      if operand is Some(op) && expr_contains_agg(op) {
+        return true
+      }
+      for br in branches {
+        if expr_contains_agg(br.0) || expr_contains_agg(br.1) {
+          return true
+        }
+      }
+      match else_ {
+        Some(e) => expr_contains_agg(e)
+        None => false
+      }
+    }
+    Cast(inner, _) => expr_contains_agg(inner)
+    Column(..)
+    | Param(_)
+    | Placeholder(_)
+    | NamedParam(_)
+    | Literal(_)
+    | Star(..)
+    | Raw(_) => false
+  }
+}
+
+///|
+priv struct VerifyScope {
+  in_where : Bool
+  enclosing_agg : String?
+}
+
+///|
+fn verify_expr(expr : SqlExpr) using (
+  scope : VerifyScope,
+) -> Unit raise SqlSemanticError {
+  match expr {
+    Func(name~, args~, ..) => {
+      let is_agg = is_aggregate_func(name)
+      if is_agg {
+        if scope.in_where {
+          raise AggInWhere(func=name)
+        }
+        if scope.enclosing_agg is Some(outer) {
+          raise NestedAgg(outer~, inner=name)
+        }
+      }
+      given scope : VerifyScope = {
+        in_where: scope.in_where,
+        enclosing_agg: if is_agg { Some(name) } else { scope.enclosing_agg },
+      }
+      for a in args {
+        verify_expr(a)
+      }
+    }
+    Window(func~, partition_by~, order_by~) => {
+      if scope.in_where {
+        match func {
+          Func(name~, ..) => raise AggInWhere(func=name)
+          _ => ()
+        }
+      }
+      given scope : VerifyScope = { in_where: false, enclosing_agg: None, }
+      verify_expr(func)
+      for p in partition_by {
+        verify_expr(p)
+      }
+      for o in order_by {
+        verify_expr(o.expr)
+      }
+    }
+    Subquery(sub) => {
+      verify_select(sub)
+      if sub.items.length() != 1 {
+        raise SubqueryCardinality(
+          detail="scalar subquery must project exactly 1 column, got \{sub.items.length()}",
+        )
+      }
+      if sub.items[0].expr is Star(..) {
+        raise SubqueryCardinality(
+          detail="scalar subquery cannot project '*' (must project exactly 1 column)",
+        )
+      }
+    }
+    Exists(sub, ..) => verify_select(sub)
+    InSubquery(lhs, sub, ..) => {
+      verify_expr(lhs)
+      verify_select(sub)
+      if sub.items.length() != 1 {
+        raise SubqueryCardinality(
+          detail="IN subquery must project exactly 1 column, got \{sub.items.length()}",
+        )
+      }
+    }
+    Unary(_, inner) => verify_expr(inner)
+    Binary(l, _, r) => {
+      verify_expr(l)
+      verify_expr(r)
+    }
+    IsNull(inner, ..) => verify_expr(inner)
+    InList(inner, items, ..) => {
+      verify_expr(inner)
+      for item in items {
+        verify_expr(item)
+      }
+    }
+    Between(x, lo, hi, ..) => {
+      verify_expr(x)
+      verify_expr(lo)
+      verify_expr(hi)
+    }
+    Like(l, r, ..) => {
+      verify_expr(l)
+      verify_expr(r)
+    }
+    Case(operand~, branches~, else_~) => {
+      if operand is Some(op) {
+        verify_expr(op)
+      }
+      for br in branches {
+        verify_expr(br.0)
+        verify_expr(br.1)
+      }
+      if else_ is Some(e) {
+        verify_expr(e)
+      }
+    }
+    Cast(inner, _) => verify_expr(inner)
+    Column(..)
+    | Param(_)
+    | Placeholder(_)
+    | NamedParam(_)
+    | Literal(_)
+    | Star(..)
+    | Raw(_) => ()
+  }
+}
+
+///|
+fn verify_table_ref(tref : TableRef) -> Unit raise SqlSemanticError {
+  match tref {
+    Table(..) => ()
+    Subquery(sub, ..) => verify_select(sub)
+    Joined(left~, right~, on~, ..) => {
+      verify_table_ref(left)
+      verify_table_ref(right)
+      if on is Some(cond) {
+        given scope : VerifyScope = { in_where: true, enclosing_agg: None, }
+        verify_expr(cond)
+      }
+    }
+  }
+}
+
+///|
+fn is_in_group_by(expr : SqlExpr, group_by : Array[SqlExpr]) -> Bool {
+  for g in group_by {
+    if expr == g {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn format_col_name(table : String?, name : String) -> String {
+  match table {
+    Some(t) => "\{t}.\{name}"
+    None => name
+  }
+}
+
+///|
+fn check_grouped_expr(expr : SqlExpr) using (
+  group_by : Array[SqlExpr],
+) -> Unit raise SqlSemanticError {
+  if is_in_group_by(expr, group_by) {
+    return
+  }
+  match expr {
+    Column(table~, name~) =>
+      raise UngroupedColumn(col=format_col_name(table, name))
+    Func(name~, args~, ..) =>
+      if is_aggregate_func(name) {
+        return
+      } else {
+        for a in args {
+          check_grouped_expr(a)
+        }
+      }
+    Window(func~, partition_by~, order_by~) => {
+      check_grouped_expr(func)
+      for p in partition_by {
+        check_grouped_expr(p)
+      }
+      for o in order_by {
+        check_grouped_expr(o.expr)
+      }
+    }
+    Unary(_, inner) => check_grouped_expr(inner)
+    Binary(l, _, r) => {
+      check_grouped_expr(l)
+      check_grouped_expr(r)
+    }
+    IsNull(inner, ..) => check_grouped_expr(inner)
+    InList(inner, items, ..) => {
+      check_grouped_expr(inner)
+      for item in items {
+        check_grouped_expr(item)
+      }
+    }
+    Between(x, lo, hi, ..) => {
+      check_grouped_expr(x)
+      check_grouped_expr(lo)
+      check_grouped_expr(hi)
+    }
+    Like(l, r, ..) => {
+      check_grouped_expr(l)
+      check_grouped_expr(r)
+    }
+    Case(operand~, branches~, else_~) => {
+      if operand is Some(op) {
+        check_grouped_expr(op)
+      }
+      for br in branches {
+        check_grouped_expr(br.0)
+        check_grouped_expr(br.1)
+      }
+      if else_ is Some(e) {
+        check_grouped_expr(e)
+      }
+    }
+    Cast(inner, _) => check_grouped_expr(inner)
+    Star(..) => raise UngroupedColumn(col="*")
+    Param(_)
+    | Placeholder(_)
+    | NamedParam(_)
+    | Literal(_)
+    | Subquery(_)
+    | Exists(_, ..)
+    | InSubquery(_, _, ..)
+    | Raw(_) => ()
+  }
+}
+
+///|
+/// Verifies SQL semantics for a `SelectStmt`.
+pub fn verify_select(stmt : SelectStmt) -> Unit raise SqlSemanticError {
+  if stmt.items.is_empty() {
+    raise EmptySelect
+  }
+  for cte in stmt.ctes {
+    verify_select(cte.query)
+  }
+  if stmt.from is Some(tref) {
+    verify_table_ref(tref)
+  }
+  {
+    given scope : VerifyScope = { in_where: true, enclosing_agg: None, }
+    if stmt.where_ is Some(w) {
+      verify_expr(w)
+    }
+    for g in stmt.group_by {
+      verify_expr(g)
+    }
+    if stmt.limit is Some(l) {
+      verify_expr(l)
+    }
+    if stmt.offset is Some(o) {
+      verify_expr(o)
+    }
+  }
+  {
+    given scope : VerifyScope = { in_where: false, enclosing_agg: None, }
+    for item in stmt.items {
+      verify_expr(item.expr)
+    }
+    if stmt.having is Some(h) {
+      verify_expr(h)
+    }
+    for o in stmt.order_by {
+      verify_expr(o.expr)
+    }
+  }
+  let has_agg = stmt.items.iter().any(it => expr_contains_agg(it.expr)) ||
+    (match stmt.having {
+      Some(h) => expr_contains_agg(h)
+      None => false
+    })
+  if !stmt.group_by.is_empty() || has_agg {
+    given group_by : Array[SqlExpr] = stmt.group_by
+    for item in stmt.items {
+      check_grouped_expr(item.expr)
+    }
+    if stmt.having is Some(h) {
+      check_grouped_expr(h)
+    }
+  }
+  for pair in stmt.set_ops {
+    verify_select(pair.1)
+  }
+}
+
+///|
+/// Verifies SQL semantics for any top-level `Statement`.
+pub fn verify_statement(stmt : Statement) -> Unit raise SqlSemanticError {
+  match stmt {
+    Select(s) => verify_select(s)
+    Insert(i) => {
+      if i.values.is_empty() {
+        raise EmptyInsertValues
+      }
+      if !i.columns.is_empty() {
+        let expected = i.columns.length()
+        for row in i.values {
+          if row.length() != expected {
+            raise InsertArityMismatch(columns=expected, values=row.length())
+          }
+        }
+      }
+      {
+        given scope : VerifyScope = { in_where: true, enclosing_agg: None, }
+        for row in i.values {
+          for v in row {
+            verify_expr(v)
+          }
+        }
+      }
+      given scope : VerifyScope = { in_where: false, enclosing_agg: None, }
+      for item in i.returning {
+        verify_expr(item.expr)
+      }
+    }
+    Update(u) => {
+      if u.assignments.is_empty() {
+        raise EmptyUpdateSet
+      }
+      {
+        given scope : VerifyScope = { in_where: true, enclosing_agg: None, }
+        for assign in u.assignments {
+          verify_expr(assign.1)
+        }
+        if u.where_ is Some(w) {
+          verify_expr(w)
+        }
+      }
+      given scope : VerifyScope = { in_where: false, enclosing_agg: None, }
+      for item in u.returning {
+        verify_expr(item.expr)
+      }
+    }
+    Delete(d) => {
+      if d.where_ is Some(w) {
+        given scope : VerifyScope = { in_where: true, enclosing_agg: None, }
+        verify_expr(w)
+      }
+      given scope : VerifyScope = { in_where: false, enclosing_agg: None, }
+      for item in d.returning {
+        verify_expr(item.expr)
+      }
+    }
+  }
+}

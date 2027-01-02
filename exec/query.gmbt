@@ -1,0 +1,248 @@
+///|
+priv enum QuerySource {
+  Ast(@ast.Statement)
+  PreRendered(@ast.RenderedSql)
+  DialectRendered((@ast.Dialect) -> String, Array[@ast.SqlValue])
+}
+
+///|
+/// A typed SQL query carrying its AST (or pre-rendered SQL) and row/cursor decoders.
+struct Query[R] {
+  source : QuerySource
+  decode : (Row) -> R raise DecodeError
+  decode_cursor : Option[(&RowCursor) -> R raise DecodeError]
+}
+
+///|
+/// Builds a `Query` from a `SelectStmt` using `FromRow`.
+pub fn[R : FromRow] Query::select(stmt : @ast.SelectStmt) -> Query[R] {
+  {
+    source: .Ast(Select(stmt)),
+    decode: row => R::from_row(row),
+    decode_cursor: .None,
+  }
+}
+
+///|
+/// Builds a `Query` from a `Statement` with an explicit zero-reflection decoder.
+pub fn[R] Query::with_decoder(
+  stmt : @ast.Statement,
+  decode : (Row) -> R raise DecodeError,
+) -> Query[R] {
+  { source: .Ast(stmt), decode, decode_cursor: .None, }
+}
+
+///|
+/// Builds a `Query` from a `Statement` with a direct zero-allocation `RowCursor` decoder.
+pub fn[R] Query::with_cursor_decoder(
+  stmt : @ast.Statement,
+  decode_cursor : (&RowCursor) -> R raise DecodeError,
+) -> Query[R] {
+  {
+    source: .Ast(stmt),
+    decode: row => decode_cursor(row),
+    decode_cursor: .Some(decode_cursor),
+  }
+}
+
+///|
+/// Builds a `Query` from pre-rendered SQL using `FromRow`.
+pub fn[R : FromRow] Query::from_rendered_row(
+  rendered : @ast.RenderedSql,
+) -> Query[R] {
+  {
+    source: .PreRendered(rendered),
+    decode: row => R::from_row(row),
+    decode_cursor: .None,
+  }
+}
+
+///|
+/// Builds a `Query` directly from SQL text, bind params, and a zero-allocation `&RowCursor` decoder.
+pub fn[R] Query::from_cursor(
+  sql : String,
+  params : Array[@ast.SqlValue],
+  decode_cursor : (&RowCursor) -> R raise DecodeError,
+) -> Query[R] {
+  {
+    source: .PreRendered({ sql, params, }),
+    decode: row => decode_cursor(row),
+    decode_cursor: .Some(decode_cursor),
+  }
+}
+
+///|
+/// Builds a `Query` directly from SQL text and bind params using `FromRow`.
+pub fn[R : FromRow] Query::from_sql_row(
+  sql : String,
+  params : Array[@ast.SqlValue],
+) -> Query[R] {
+  {
+    source: .PreRendered({ sql, params, }),
+    decode: row => R::from_row(row),
+    decode_cursor: .None,
+  }
+}
+
+///|
+/// Builds a dialect-dispatched `Query` from a static `(Dialect) -> String`
+/// selector, bind params, and a zero-allocation `&RowCursor` decoder.
+pub fn[R] Query::from_dialect_cursor(
+  sql_for : (@ast.Dialect) -> String,
+  params : Array[@ast.SqlValue],
+  decode_cursor : (&RowCursor) -> R raise DecodeError,
+) -> Query[R] {
+  {
+    source: .DialectRendered(sql_for, params),
+    decode: row => decode_cursor(row),
+    decode_cursor: .Some(decode_cursor),
+  }
+}
+
+///|
+/// Builds a dialect-dispatched `Query` from a static `(Dialect) -> String`
+/// selector and bind params using `FromRow`.
+pub fn[R : FromRow] Query::from_dialect_sql_row(
+  sql_for : (@ast.Dialect) -> String,
+  params : Array[@ast.SqlValue],
+) -> Query[R] {
+  {
+    source: .DialectRendered(sql_for, params),
+    decode: row => R::from_row(row),
+    decode_cursor: .None,
+  }
+}
+
+///|
+/// Renders this query for `dialect`.
+pub fn[R] Query::render(
+  self : Query[R],
+  dialect : @ast.Dialect,
+) -> @ast.RenderedSql {
+  match self.source {
+    Ast(stmt) => @ast.render_statement(stmt, dialect)
+    PreRendered(r) => r
+    DialectRendered(sql_for, params) => { sql: sql_for(dialect), params, }
+  }
+}
+
+///|
+/// Runs SQL semantic verification when backed by an AST.
+pub fn[R] Query::verify(self : Query[R]) -> Unit raise @ast.SqlSemanticError {
+  match self.source {
+    Ast(stmt) => @ast.verify_statement(stmt)
+    PreRendered(_) | DialectRendered(_, _) => ()
+  }
+}
+
+///|
+/// Decodes a `Row` using this query's decoder.
+pub fn[R] Query::decode_row(self : Query[R], row : Row) -> R raise DecodeError {
+  let decode = self.decode
+  decode(row)
+}
+
+///|
+/// Decodes directly from a `&RowCursor` without intermediate `Row` / `Array[SqlValue]` boxing
+/// when a cursor decoder is attached (falling back to `decode_row` if backed by `Row`).
+pub fn[R] Query::decode_cursor_row(
+  self : Query[R],
+  cur : &RowCursor,
+) -> R raise DecodeError {
+  match self.decode_cursor {
+    Some(dc) => dc(cur)
+    None => {
+      let cols : Array[String] = []
+      let vals : Array[@ast.SqlValue] = []
+      let n = cur.col_count()
+      for i in 0..<n {
+        cols.push(cur.col_name(i))
+        vals.push(cur.get_value(i))
+      }
+      self.decode_row(Row::from_values(cols, vals))
+    }
+  }
+}
+
+///|
+/// Returns `true` if this query carries a direct zero-allocation `RowCursor` decoder.
+pub fn[R] Query::has_cursor_decoder(self : Query[R]) -> Bool {
+  self.decode_cursor is Some(_)
+}
+
+///|
+/// Table metadata supporting typed `select_all`, `find_by_pk`, and `delete_by_pk`.
+pub struct TableMeta[R, Pk] {
+  table : String
+  pk_column : String
+  columns : Array[String]
+  decode : (Row) -> R raise DecodeError
+  priv _pk_marker : Pk?
+}
+
+///|
+/// Constructs a `TableMeta` descriptor.
+pub fn[R, Pk] TableMeta::new(
+  table : String,
+  pk_column : String,
+  columns : Array[String],
+  decode : (Row) -> R raise DecodeError,
+) -> TableMeta[R, Pk] {
+  { table, pk_column, columns, decode, _pk_marker: .None, }
+}
+
+///|
+fn[R, Pk] TableMeta::select_parts(self : TableMeta[R, Pk]) -> #(
+  items : Array[@ast.SelectItem],
+  from : @ast.TableRef,
+) {
+  let items = self.columns.map(
+    c => @ast.SelectItem::new(@ast.Column(table=None, name=c)),
+  )
+  let from = @ast.Table(schema=None, name=self.table, alias_=None)
+  #(items = items, from = from)
+}
+
+///|
+/// Builds a `SELECT col1, col2, ... FROM table` query.
+pub fn[R, Pk] TableMeta::select_all_query(self : TableMeta[R, Pk]) -> Query[R] {
+  let parts = self.select_parts()
+  let stmt = @ast.SelectStmt::new(parts.items, from=parts.from)
+  Query::with_decoder(.Select(stmt), self.decode)
+}
+
+///|
+/// Builds a `SELECT col1, col2, ... FROM table WHERE pk = $1` query.
+pub fn[R, Pk : ToSql] TableMeta::find_by_pk_query(
+  self : TableMeta[R, Pk],
+  pk : Pk,
+) -> Query[R] {
+  let parts = self.select_parts()
+  let stmt = @ast.SelectStmt::new(
+    parts.items,
+    from=parts.from,
+    where_=@ast.Binary(
+      Column(table=None, name=self.pk_column),
+      Eq,
+      Param(pk.to_sql()),
+    ),
+  )
+  Query::with_decoder(.Select(stmt), self.decode)
+}
+
+///|
+/// Builds a `DELETE FROM table WHERE pk = $1` statement.
+pub fn[R, Pk : ToSql] TableMeta::delete_by_pk_stmt(
+  self : TableMeta[R, Pk],
+  pk : Pk,
+) -> @ast.Statement {
+  .Delete(
+    {
+      table: Table(schema=None, name=self.table, alias_=None),
+      where_: Some(
+        Binary(Column(table=None, name=self.pk_column), Eq, Param(pk.to_sql())),
+      ),
+      returning: [],
+    },
+  )
+}

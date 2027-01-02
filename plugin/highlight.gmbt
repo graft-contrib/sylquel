@@ -1,0 +1,840 @@
+///|
+/// LSP semantic token, hover markdown, origin `Span` provenance, and sub-span
+/// diagnostic analysis for Sylquel `select! { ... }`, SQL tagged strings
+/// (`pg$|`, `sqlite$|`, `mysql$|`, `sql$|`), and `#@sylquel.table(...)`.
+
+///|
+priv struct LspAnalysis {
+  tokens : Array[@elab.SemanticToken]
+  hovers : Array[@elab.HoverTip]
+  param_spans : Map[String, @elab.Span]
+  col_spans : Map[String, @elab.Span]
+}
+
+///|
+fn mk_semtok(span : @elab.Span, token_type : String) -> @elab.SemanticToken {
+  { span, token_type, modifiers: [], }
+}
+
+///|
+fn mk_hover(span : @elab.Span, markdown : String) -> @elab.HoverTip {
+  { span, markdown, }
+}
+
+///|
+fn mk_symref(
+  span : @elab.Span,
+  target_item : String,
+  target_pkg~ : String = "",
+  target_member~ : String = "",
+  kind~ : String = "",
+) -> @elab.SymbolRef {
+  { span, target_pkg, target_item, target_member, kind, }
+}
+
+///|
+fn mk_error_diag(message : String, span : @elab.Span) -> @elab.Diag {
+  { severity: Error, message, span, notes: [], suggestions: [], }
+}
+
+///|
+/// Unified plugin token view over strict `@ast.SqlLexer` with private
+/// mid-typing recovery for bare `:`, unterminated literals, and comments.
+priv enum PluginSqlTokKind {
+  Ident(String)
+  QuotedIdent(String)
+  Str
+  Num
+  NamedParam(String)
+  Placeholder
+  Comment
+  ColonHole
+  Punct(String)
+}
+
+///|
+fn PluginSqlTokKind::ident_name(self : PluginSqlTokKind) -> String? {
+  match self {
+    Ident(w) | QuotedIdent(w) => Some(w)
+    _ => None
+  }
+}
+
+///|
+priv struct PluginSqlTok {
+  kind : PluginSqlTokKind
+  start : Int32
+  end : Int32
+}
+
+///|
+fn lex_sql_plugin_tokens(src : String) -> Array[PluginSqlTok] {
+  let out : Array[PluginSqlTok] = []
+  let lexer = @ast.SqlLexer::new(src, include_comments=true)
+  while true {
+    let tok = lexer.next() catch {
+      @ast.SqlParseError(pos~, message~) => {
+        let end_pos = lexer.pos()
+        if end_pos <= pos {
+          break
+        }
+        let slice = src.clamped_view(start=pos, end=end_pos).to_owned()
+        if message.contains("unterminated block comment") {
+          out.push({ kind: Comment, start: pos, end: end_pos, })
+        } else if message.contains("unterminated string") {
+          out.push({ kind: Str, start: pos, end: end_pos, })
+        } else if message.contains("unterminated quoted identifier") {
+          let inner_s = if pos + 1 <= end_pos { pos + 1 } else { pos }
+          let inner = src.clamped_view(start=inner_s, end=end_pos).to_owned()
+          out.push({ kind: QuotedIdent(inner), start: pos, end: end_pos, })
+        } else if slice == ":" {
+          out.push({ kind: ColonHole, start: pos, end: end_pos, })
+        } else {
+          out.push({ kind: Punct(slice), start: pos, end: end_pos, })
+        }
+        continue
+      }
+    }
+    match tok.kind {
+      Eof => break
+      Ident(w) => out.push({ kind: Ident(w), start: tok.start, end: tok.end, })
+      QuotedIdent(w) =>
+        out.push({ kind: QuotedIdent(w), start: tok.start, end: tok.end, })
+      Str(_) => out.push({ kind: Str, start: tok.start, end: tok.end, })
+      IntLit(_) | FloatLit(_) =>
+        out.push({ kind: Num, start: tok.start, end: tok.end, })
+      Placeholder(_) =>
+        out.push({ kind: Placeholder, start: tok.start, end: tok.end, })
+      NamedParam(n) =>
+        out.push({ kind: NamedParam(n), start: tok.start, end: tok.end, })
+      Comment => out.push({ kind: Comment, start: tok.start, end: tok.end, })
+      _ => {
+        let txt = src.clamped_view(start=tok.start, end=tok.end).to_owned()
+        out.push({ kind: Punct(txt), start: tok.start, end: tok.end, })
+      }
+    }
+  }
+  out
+}
+
+///|
+fn plugin_toks_to_flat(src : String, toks : Array[PluginSqlTok]) -> Array[(
+  String,
+  String,
+  Int32,
+  Int32,
+)] {
+  let out : Array[(String, String, Int32, Int32)] = []
+  for t in toks {
+    match t.kind {
+      Comment => ()
+      Ident(w) | QuotedIdent(w) => out.push(("ident", w, t.start, t.end))
+      NamedParam(n) => out.push(("param", n, t.start, t.end))
+      ColonHole => out.push(("colon", ":", t.start, t.end))
+      Str =>
+        out.push(
+          (
+            "str",
+            src.clamped_view(start=t.start, end=t.end).to_owned(),
+            t.start,
+            t.end,
+          ),
+        )
+      Num =>
+        out.push(
+          (
+            "num",
+            src.clamped_view(start=t.start, end=t.end).to_owned(),
+            t.start,
+            t.end,
+          ),
+        )
+      Placeholder =>
+        out.push(
+          (
+            "punct",
+            src.clamped_view(start=t.start, end=t.end).to_owned(),
+            t.start,
+            t.end,
+          ),
+        )
+      Punct(p) => out.push(("punct", p, t.start, t.end))
+    }
+  }
+  out
+}
+
+///|
+fn next_non_comment_idx(toks : Array[PluginSqlTok], start : Int32) -> Int32 {
+  let mut i = start
+  while i < toks.length() && toks[i].kind is Comment {
+    i += 1
+  }
+  i
+}
+
+///|
+priv struct AliasBinding {
+  table_name : String
+  schema : TableSchema?
+  subquery_meta : ConstQueryInfo?
+  nullable : Bool
+}
+
+///|
+fn collect_table_ref_aliases(
+  tref : @ast.TableRef,
+  tables : Map[String, TableSchema],
+  nullable : Bool,
+  out : Map[String, AliasBinding],
+) -> Unit {
+  match tref {
+    Table(name~, alias_~, ..) => {
+      let key = lower_ascii_str(name)
+      let schema = tables.get(key)
+      let binding : AliasBinding = {
+        table_name: name,
+        schema,
+        subquery_meta: None,
+        nullable,
+      }
+      out[key] = binding
+      if alias_ is Some(al) && !al.is_empty() {
+        out[lower_ascii_str(al)] = binding
+      }
+    }
+    Subquery(_, alias_~) =>
+      if !alias_.is_empty() {
+        out[lower_ascii_str(alias_)] = {
+          table_name: alias_,
+          schema: None,
+          subquery_meta: None,
+          nullable,
+        }
+      }
+    Joined(left~, kind~, right~, ..) => {
+      let (ln, rn) = match kind {
+        Inner | Cross => (nullable, nullable)
+        Left => (nullable, true)
+        Right => (true, nullable)
+        Full => (true, true)
+      }
+      collect_table_ref_aliases(left, tables, ln, out)
+      collect_table_ref_aliases(right, tables, rn, out)
+    }
+  }
+}
+
+///|
+fn collect_stmt_aliases(
+  stmt : @ast.Statement,
+  tables : Map[String, TableSchema],
+) -> Map[String, AliasBinding] {
+  let out : Map[String, AliasBinding] = Map([])
+  match stmt {
+    Select(sel) => {
+      for cte in sel.ctes {
+        if cte.query.from is Some(tref) {
+          collect_table_ref_aliases(tref, tables, false, out)
+        }
+      }
+      if sel.from is Some(tref) {
+        collect_table_ref_aliases(tref, tables, false, out)
+      }
+    }
+    Insert(ins) => collect_table_ref_aliases(ins.table, tables, false, out)
+    Update(upd) => collect_table_ref_aliases(upd.table, tables, false, out)
+    Delete(del) => collect_table_ref_aliases(del.table, tables, false, out)
+  }
+  out
+}
+
+///|
+fn read_prev_ident(src : String, end_pos : Int32) -> (String, Int32) {
+  let mut e = end_pos
+  while e > 0 && is_dsl_ws(src.code_unit_at(e - 1).to_int()) {
+    e -= 1
+  }
+  let mut s = e
+  while s > 0 && is_dsl_ident_cont(src.code_unit_at(s - 1).to_int()) {
+    s -= 1
+  }
+  (src.clamped_view(start=s, end=e).to_owned(), s)
+}
+
+///|
+fn preceding_join_is_outer(src : String, before_pos : Int32) -> Bool {
+  let mut e = before_pos
+  while e > 0 &&
+    (is_dsl_ws(src.code_unit_at(e - 1).to_int()) || src.code_unit_at(e - 1).to_int() == 0x28) {
+    e -= 1
+  }
+  let (w1, s1) = read_prev_ident(src, e)
+  if w1.is_empty() {
+    return false
+  }
+  let l1 = lower_ascii_str(w1)
+  if l1 == "left_join" || l1 == "full_join" {
+    return true
+  }
+  if upper_ascii_str(w1) == "JOIN" {
+    let (w2, s2) = read_prev_ident(src, s1)
+    let u2 = upper_ascii_str(w2)
+    if u2 == "LEFT" || u2 == "FULL" {
+      return true
+    }
+    if u2 == "OUTER" {
+      let (w3, _) = read_prev_ident(src, s2)
+      let u3 = upper_ascii_str(w3)
+      return u3 == "LEFT" || u3 == "FULL"
+    }
+  }
+  false
+}
+
+///|
+/// Enriches `aliases` with `subquery_meta` for aliases bound to known `const`
+/// queries (`from Ranking as ranked`, `from (Ranking) as ranked`, or
+/// `FROM (\{Ranking}) AS ranked`), preserving outer-join nullability.
+fn bind_subquery_aliases(
+  parts : Array[@elab.TextPart],
+  args : Array[String],
+  queries : Map[String, ConstQueryInfo],
+  aliases : Map[String, AliasBinding],
+) -> Unit {
+  if queries.is_empty() {
+    return
+  }
+  // Raw SQL `(\{Ranking}) AS ranked` across `args[i]` -> `parts[i + 1]`
+  for i, raw_arg in args {
+    let qname = raw_arg.trim().to_owned()
+    if queries.get(qname) is Some(qmeta) && i + 1 < parts.length() {
+      let tail = parts[i + 1].text
+      let mut pos = skip_dsl_ws(tail, 0)
+      if pos < tail.length() && tail.code_unit_at(pos).to_int() == 0x29 {
+        pos = skip_dsl_ws(tail, pos + 1)
+        if pos < tail.length() && is_dsl_ident_start(tail.code_unit_at(pos).to_int()) {
+          let (w1, after_w1) = read_dsl_ident_at(tail, pos)
+          let al = if lower_ascii_str(w1) == "as" {
+            let p2 = skip_dsl_ws(tail, after_w1)
+            if p2 < tail.length() && is_dsl_ident_start(tail.code_unit_at(p2).to_int()) {
+              read_dsl_ident_at(tail, p2).0
+            } else {
+              ""
+            }
+          } else {
+            w1
+          }
+          if !al.is_empty() {
+            let key = lower_ascii_str(al)
+            let inferred_outer = i < parts.length() &&
+              preceding_join_is_outer(parts[i].text, parts[i].text.length())
+            let nullable = match aliases.get(key) {
+              Some(b) => b.nullable || inferred_outer
+              None => inferred_outer
+            }
+            aliases[key] = {
+              table_name: qname,
+              schema: None,
+              subquery_meta: Some(qmeta),
+              nullable,
+            }
+          }
+        }
+      }
+    }
+  }
+  // `from Ranking as ranked` or `from (Ranking) as ranked` in `select!`
+  for tp in parts {
+    let part = tp.text
+    let toks = lex_sql_plugin_tokens(part)
+    let n = toks.length()
+    let mut ti : Int32 = 0
+    while ti < n {
+      if ti + 1 < n &&
+        toks[ti].kind is Punct("/") &&
+        toks[ti + 1].kind is Punct("/") &&
+        toks[ti].end == toks[ti + 1].start {
+        let mut line_end = toks[ti + 1].end
+        while line_end < part.length() && part.code_unit_at(line_end).to_int() != 0x0a {
+          line_end += 1
+        }
+        ti += 2
+        while ti < n && toks[ti].start < line_end {
+          ti += 1
+        }
+        continue
+      }
+      match toks[ti].kind {
+        Ident(w) =>
+          if queries.get(w) is Some(qmeta) {
+            let mut ni = next_non_comment_idx(toks, ti + 1)
+            if ni < n && toks[ni].kind is Punct(")") {
+              ni = next_non_comment_idx(toks, ni + 1)
+            }
+            if ni < n &&
+              toks[ni].kind is Ident(kw) &&
+              lower_ascii_str(kw) == "as" {
+              let ai = next_non_comment_idx(toks, ni + 1)
+              if ai < n && toks[ai].kind.ident_name() is Some(al) {
+                let key = lower_ascii_str(al)
+                let inferred_outer = preceding_join_is_outer(
+                  part,
+                  toks[ti].start,
+                )
+                let nullable = match aliases.get(key) {
+                  Some(b) => b.nullable || inferred_outer
+                  None => inferred_outer
+                }
+                aliases[key] = {
+                  table_name: w,
+                  schema: None,
+                  subquery_meta: Some(qmeta),
+                  nullable,
+                }
+              }
+            }
+          }
+        _ => ()
+      }
+      ti += 1
+    }
+  }
+}
+
+///|
+fn schema_has_col(schema : TableSchema, col_name : String) -> Bool {
+  for col in schema.cols {
+    if col.0 == col_name {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn lookup_unqualified_schema_col(
+  aliases : Map[String, AliasBinding],
+  col_name : String,
+) -> (TableSchema, String)? {
+  let seen_tables : Map[String, Bool] = Map([])
+  let hits : Array[(TableSchema, String)] = []
+  for _, binding in aliases {
+    let tkey = lower_ascii_str(binding.table_name)
+    if seen_tables.contains(tkey) {
+      continue
+    }
+    seen_tables[tkey] = true
+    if binding.schema is Some(schema) && schema_has_col(schema, col_name) {
+      hits.push((schema, col_name))
+    }
+  }
+  if hits.length() == 1 {
+    Some(hits[0])
+  } else {
+    None
+  }
+}
+
+///|
+/// Extracts `'ident'` (or `'alias.ident'`) quoted tokens from an error message
+/// and locates the first matching token span across `parts` so compile errors
+/// land on the offending SQL/DSL identifier rather than the whole macro block.
+fn locate_error_diag(
+  msg : String,
+  parts : Array[@elab.TextPart],
+  fallback_span : @elab.Span,
+) -> @elab.Diag {
+  let mlen = msg.length()
+  let mut search_from : Int32 = 0
+  for i in 0..<(mlen - 1) {
+    if msg.code_unit_at(i).to_int() == 0x3a && msg.code_unit_at(i + 1).to_int() == 0x20 {
+      search_from = i + 2
+      break
+    }
+  }
+  let candidates : Array[String] = []
+  let mut mi = search_from
+  while mi < mlen {
+    if msg.code_unit_at(mi).to_int() == 0x27 {
+      let mut mj = mi + 1
+      while mj < mlen && msg.code_unit_at(mj).to_int() != 0x27 {
+        mj += 1
+      }
+      if mj > mi + 1 && mj < mlen {
+        let cand = msg.clamped_view(start=mi + 1, end=mj).to_owned()
+        if is_plain_ident(cand) {
+          candidates.push(cand)
+        } else if find_char_pos(cand, 0x2e) is Some(dot_pos) {
+          let tail = cand.clamped_view(
+            start=dot_pos + 1,
+            end=cand.length(),
+          ).to_owned()
+          if is_plain_ident(tail) {
+            candidates.push(tail)
+          }
+        }
+      }
+      mi = mj + 1
+      continue
+    }
+    mi += 1
+  }
+  for token in candidates {
+    for part in parts {
+      for tok in lex_sql_plugin_tokens(part.text) {
+        match tok.kind {
+          Ident(w) | QuotedIdent(w) if w == token =>
+            return mk_error_diag(msg, part.span_of(tok.start, tok.end))
+          _ => ()
+        }
+      }
+    }
+  }
+  mk_error_diag(msg, fallback_span)
+}
+
+///|
+fn join_parts_with_placeholders(
+  parts : Array[@elab.TextPart],
+  arg_count : Int32,
+) -> (String, Array[Int32]) {
+  let sql_buf = StringBuilder()
+  let part_starts : Array[Int32] = []
+  let mut cur_len : Int32 = 0
+  for i, part in parts {
+    part_starts.push(cur_len)
+    sql_buf.write_string(part.text)
+    cur_len += part.text.length()
+    if i < arg_count {
+      let ph = "$\{i + 1}"
+      sql_buf.write_string(ph)
+      cur_len += ph.length()
+    }
+  }
+  (sql_buf.to_string(), part_starts)
+}
+
+///|
+fn collect_partial_aliases(
+  parts : Array[@elab.TextPart],
+  args : Array[String],
+  is_select_dsl : Bool,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+) -> Map[String, AliasBinding] {
+  if is_select_dsl {
+    if parts.is_empty() {
+      Map([])
+    } else {
+      parse_select_dsl_tolerant(parts[0].text, tables, queries).aliases
+    }
+  } else {
+    let (full_sql, _) = join_parts_with_placeholders(parts, args.length())
+    let flat_toks = plugin_toks_to_flat(
+      full_sql,
+      lex_sql_plugin_tokens(full_sql),
+    )
+    collect_sql_aliases_for_ide(
+      full_sql,
+      parts,
+      args,
+      flat_toks,
+      tables,
+      queries,
+    )
+  }
+}
+
+///|
+fn format_table_hover(table_name : String, schema : TableSchema) -> String {
+  let cols_str = schema.cols.map(
+    fn(c) {
+      let ty_str = format_ty_display(c.1)
+      match schema.pk_col {
+        Some(pk) if c.0 == pk => "\{c.0}: \{ty_str} PK"
+        _ => "\{c.0}: \{ty_str}"
+      }
+    },
+  ).join(", ")
+  "```sql\ntable \{table_name} (\{cols_str})\n```\n`struct \{schema.qualified_type()}`"
+}
+
+///|
+fn format_const_query_hover(
+  qmeta : ConstQueryInfo,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+) -> String {
+  let cols = find_const_query_cols(qmeta, tables, queries)
+  let qname = qmeta.qualified_type()
+  let sig = if is_select_const_query(qmeta, queries) || !cols.is_empty() {
+    "const \{qname} : Query[\{qmeta.qualified_row_type()}]"
+  } else {
+    "const \{qname}"
+  }
+  if cols.is_empty() {
+    "```moonbit\n\{sig}\n```"
+  } else {
+    let col_str = cols.map(fn(c) { "\{c.0}: \{format_ty_display(c.1)}" }).join(
+      ", ",
+    )
+    "```moonbit\n\{sig}\n```\n`\{col_str}`"
+  }
+}
+
+///|
+fn format_alias_hover(
+  alias_name : String,
+  binding : AliasBinding,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+) -> String {
+  let cols = format_alias_cols_summary(binding, tables, queries)
+  let cols_line = if cols.is_empty() {
+    ""
+  } else {
+    "\n`" + cols.map(fn(c) { "\{c.0}: \{format_ty_display(c.1)}" }).join(", ") +
+      "`"
+  }
+  let head = match binding.schema {
+    Some(schema) =>
+      "alias \{alias_name} → \{binding.table_name} (\{schema.qualified_type()})"
+    None =>
+      match binding.subquery_meta {
+        Some(qmeta) => {
+          let qt = if is_select_const_query(qmeta, queries) ||
+            !cols.is_empty() {
+            "const Query[\{qmeta.qualified_row_type()}]"
+          } else {
+            "const \{qmeta.qualified_type()}"
+          }
+          "alias \{alias_name} → \{qmeta.name} (\{qt})"
+        }
+        None => "alias \{alias_name} → \{binding.table_name}"
+      }
+  }
+  "```sql\n\{head}\n```\{cols_line}"
+}
+
+///|
+fn format_column_hover(
+  col_name : String,
+  ty : @elab.Ty,
+  owner : String,
+  nullable~ : Bool = false,
+) -> String {
+  let qualified = if owner.is_empty() {
+    col_name
+  } else {
+    "\{owner}.\{col_name}"
+  }
+  let suffix = if nullable { "\n*outer join*" } else { "" }
+  "```sql\n\{qualified} : \{format_ty_display(ty)}\n```\{suffix}"
+}
+
+///|
+fn format_param_hover(param_name : String, ty : @elab.Ty?) -> String {
+  match ty {
+    Some(t) if !is_sql_value_ty(t) =>
+      "```sql\n:\{param_name} : \{format_ty_display(t)}\n```"
+    _ => "```sql\n:\{param_name}\n```"
+  }
+}
+
+///|
+fn format_clause_hover(kw : String, compiled_sql : String) -> String {
+  let (snippet, doc) = match kw {
+    "distinct" => ("distinct", "Removes duplicate rows.")
+    "from" => ("from <table> as <alias>", "Primary table or `const` subquery.")
+    "join" | "inner_join" =>
+      ("inner_join <src> as <a> on <cond>", "Inner join.")
+    "left_join" =>
+      ("left_join <src> as <a> on <cond>", "Right columns lift to `T?`.")
+    "right_join" =>
+      ("right_join <src> as <a> on <cond>", "Left columns lift to `T?`.")
+    "full_join" =>
+      ("full_join <src> as <a> on <cond>", "Both sides lift to `T?`.")
+    "cross_join" => ("cross_join <src> as <a>", "Cartesian product.")
+    "select" =>
+      (
+        "select { alias: expr, ... }",
+        "Projects typed columns into `<Query>Row`.",
+      )
+    "where" =>
+      ("where <expr> | where { p1, p2 }", "Filters rows before grouping.")
+    "group_by" => ("group_by <expr>, ...", "Groups rows for aggregates.")
+    "having" => ("having <expr>", "Filters aggregated groups.")
+    "order_by" => ("order_by <expr> [asc | desc]", "Orders result rows.")
+    "limit" => ("limit <Int64>", "Caps returned row count.")
+    "offset" => ("offset <Int64>", "Skips leading rows.")
+    _ => (kw, "SQL DSL clause.")
+  }
+  if kw == "select" && !compiled_sql.is_empty() {
+    "```sql\n\{compiled_sql}\n```\n\{doc}"
+  } else {
+    "```sql\n\{snippet}\n```\n\{doc}"
+  }
+}
+
+///|
+fn lookup_col_on_binding(
+  binding : AliasBinding,
+  col_name : String,
+  tables~ : Map[String, TableSchema] = Map([]),
+  queries~ : Map[String, ConstQueryInfo] = Map([]),
+) -> (String, @elab.Ty)? {
+  match binding.schema {
+    Some(schema) => {
+      for col in schema.cols {
+        if col.0 == col_name {
+          let ty = if binding.nullable { lift_opt_ty(col.1) } else { col.1 }
+          return Some((binding.table_name, ty))
+        }
+      }
+      None
+    }
+    None =>
+      match binding.subquery_meta {
+        Some(qmeta) => {
+          for col in find_const_query_cols(qmeta, tables, queries) {
+            if col.0 == col_name {
+              let ty = if binding.nullable { lift_opt_ty(col.1) } else { col.1 }
+              return Some((qmeta.name, ty))
+            }
+          }
+          None
+        }
+        None => None
+      }
+  }
+}
+
+///|
+fn lookup_unqualified_col(
+  aliases : Map[String, AliasBinding],
+  col_name : String,
+  expected_fields : Array[@elab.FieldView],
+  expected_ty : String?,
+  tables~ : Map[String, TableSchema] = Map([]),
+  queries~ : Map[String, ConstQueryInfo] = Map([]),
+) -> (String, @elab.Ty, Bool)? {
+  let seen_tables : Map[String, Bool] = Map([])
+  let hits : Array[(String, @elab.Ty, Bool)] = []
+  for _, binding in aliases {
+    let tkey = lower_ascii_str(binding.table_name)
+    if seen_tables.contains(tkey) {
+      continue
+    }
+    seen_tables[tkey] = true
+    if lookup_col_on_binding(binding, col_name, tables~, queries~) is Some(
+      hit
+    ) {
+      hits.push((hit.0, hit.1, binding.nullable))
+    }
+  }
+  if hits.length() == 1 {
+    return Some(hits[0])
+  }
+  for f in expected_fields {
+    if f.name == col_name {
+      return Some((expected_ty.unwrap_or(""), f.ty, false))
+    }
+  }
+  None
+}
+
+///|
+fn is_dsl_expr_kw(lower_word : String) -> Bool {
+  match lower_word {
+    "on"
+    | "as"
+    | "and"
+    | "or"
+    | "not"
+    | "in"
+    | "is"
+    | "null"
+    | "like"
+    | "ilike"
+    | "between"
+    | "case"
+    | "when"
+    | "then"
+    | "else"
+    | "end"
+    | "asc"
+    | "desc"
+    | "true"
+    | "false"
+    | "distinct" => true
+    _ => false
+  }
+}
+
+///|
+fn is_sql_kw(upper_word : String) -> Bool {
+  match upper_word {
+    "SELECT"
+    | "DISTINCT"
+    | "FROM"
+    | "WHERE"
+    | "AND"
+    | "OR"
+    | "NOT"
+    | "ILIKE"
+    | "LIKE"
+    | "JOIN"
+    | "INNER"
+    | "LEFT"
+    | "RIGHT"
+    | "FULL"
+    | "CROSS"
+    | "OUTER"
+    | "ON"
+    | "ORDER"
+    | "BY"
+    | "GROUP"
+    | "HAVING"
+    | "LIMIT"
+    | "OFFSET"
+    | "AS"
+    | "INSERT"
+    | "INTO"
+    | "UPDATE"
+    | "DELETE"
+    | "SET"
+    | "VALUES"
+    | "RETURNING"
+    | "IN"
+    | "IS"
+    | "NULL"
+    | "DESC"
+    | "ASC"
+    | "BETWEEN"
+    | "CASE"
+    | "WHEN"
+    | "THEN"
+    | "ELSE"
+    | "END"
+    | "WITH"
+    | "UNION"
+    | "INTERSECT"
+    | "EXCEPT"
+    | "ALL"
+    | "EXISTS"
+    | "CAST"
+    | "TRUE"
+    | "FALSE" => true
+    _ => false
+  }
+}
+
+///|
+priv enum DslScanCtx {
+  Normal
+  AfterFromTable
+  AfterFromAs
+  ExpectTable
+  InSelect
+}

@@ -1,0 +1,683 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct User {
+  id : Int64
+  name : String
+  email : String
+  secret : String
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Person {
+  id : Int64
+  name : String
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Sale {
+  id : Int64
+  person : Int64
+  amount : Int64
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct SaleNote {
+  id : Int64
+  person : Int64
+  amount : Int64
+  note : String?
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Dept {
+  id : Int64
+  title : String
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Employee {
+  id : Int64
+  name : String
+  dept_id : Int64
+  manager_id : Int64?
+}
+
+///|
+test "row: fluent single-table select, filter, distinct, order_by, limit, offset, and struct decoding" {
+  let users = @row.from[User]("users")
+  assert_eq(users.column_names(), ["id", "name", "email", "secret"])
+
+  let q = users.filter(
+    u => u.id.ge(1L).and_(u.name.like("a%")),
+  ).distinct().select(
+    u => #(email = u.email, user_id = u.id, score = u.id.mul(2L)),
+  ).order_by(r => [r.score.desc(), r.user_id.asc()]).limit(10L).offset(5L)
+  q.verify()
+  assert_eq(q.column_names(), ["email", "user_id", "score"])
+  assert_eq(
+    q.render(Postgres).sql,
+    "SELECT DISTINCT \"email\", \"id\" AS \"user_id\", \"id\" * $1 AS \"score\" FROM \"users\" WHERE \"id\" >= $2 AND \"name\" LIKE $3 ORDER BY \"score\" DESC, \"user_id\" ASC LIMIT $4 OFFSET $5",
+  )
+
+  let db = @exec.MockExecutor::new(dialect=Postgres)
+  db.push_rows(
+    [
+      @exec.Row::from_values(
+        ["email", "user_id", "score"],
+        [Text("ada@example.com"), Int64(7L), Int64(14L)],
+      ),
+    ],
+  )
+  let rows = q.fetch_all(db)
+  assert_eq(rows.length(), 1)
+  assert_eq(rows[0].email, "ada@example.com")
+  assert_eq(rows[0].user_id, 7L)
+  assert_eq(rows[0].score, 14L)
+
+  // Direct struct decoding via fetch_structs / fetch_struct_one / fetch_struct_opt
+  let one_user_q = users.filter(u => u.id.eq(7L))
+  db.push_rows(
+    [
+      @exec.Row::from_values(
+        ["id", "name", "email", "secret"],
+        [Int64(7L), Text("ada"), Text("ada@example.com"), Text("pw")],
+      ),
+    ],
+  )
+  let struct_rows : Array[User] = one_user_q.fetch_structs(db)
+  assert_eq(struct_rows.length(), 1)
+  assert_eq(
+    struct_rows[0],
+    User::{ id: 7L, name: "ada", email: "ada@example.com", secret: "pw", },
+  )
+
+  db.push_rows(
+    [
+      @exec.Row::from_values(
+        ["id", "name", "email", "secret"],
+        [Int64(7L), Text("ada"), Text("ada@example.com"), Text("pw")],
+      ),
+    ],
+  )
+  let single_u : User = one_user_q.fetch_struct_one(db)
+  assert_eq(single_u.name, "ada")
+
+  db.push_rows([])
+  let empty_u : User? = one_user_q.fetch_struct_opt(db)
+  assert_eq(empty_u, None)
+}
+
+///|
+test "row: duplicate id columns across 2-way, 3-way, self-join, unaliased, and all 5 join kinds" {
+  let people = @row.from[Person]("person", alias_="p")
+  let sales = @row.from[Sale]("sale", alias_="s")
+  let depts = @row.from[Dept]("dept", alias_="d")
+
+  // INNER JOIN with duplicate `id` on both Person and Sale (no prefix/rename)
+  let inner_q = people.inner_join(sales, (p, s) => p.id.eq(s.person))
+  inner_q.verify()
+  assert_eq(
+    inner_q.render(Postgres).sql,
+    "SELECT \"p\".\"id\", \"p\".\"name\", \"s\".\"id\", \"s\".\"person\", \"s\".\"amount\" FROM \"person\" AS \"p\" INNER JOIN \"sale\" AS \"s\" ON \"p\".\"id\" = \"s\".\"person\"",
+  )
+
+  // Direct fetch_all WITHOUT .select(...) returns Array[(PersonRow, SaleRow)]
+  let db = @exec.MockExecutor::new(dialect=Postgres)
+  db.push_rows(
+    [
+      @exec.Row::from_values(
+        ["id", "name", "id", "person", "amount"],
+        [Int64(1L), Text("alice"), Int64(101L), Int64(1L), Int64(50L)],
+      ),
+    ],
+  )
+  let pairs = inner_q.fetch_all(db)
+  assert_eq(pairs.length(), 1)
+  let (p0, s0) = pairs[0]
+  assert_eq(p0.id, 1L)
+  assert_eq(p0.name, "alice")
+  assert_eq(s0.id, 101L)
+  assert_eq(s0.amount, 50L)
+
+  // LEFT JOIN with idempotent NullableScope (SaleNote.note : String? stays String?)
+  let sale_notes = @row.from[SaleNote]("sale", alias_="s")
+  let left_q = people.left_join(sale_notes, (p, s) => p.id.eq(s.person)).select(
+    (p, s) => #(
+      customer = p.name,
+      amount = s.amount,
+      note = s.note,
+      safe_note = s.note.coalesce("none"),
+    ),
+  )
+  left_q.verify()
+  assert_eq(
+    left_q.render(Sqlite).sql,
+    "SELECT \"p\".\"name\" AS \"customer\", \"s\".\"amount\", \"s\".\"note\", COALESCE(\"s\".\"note\", ?1) AS \"safe_note\" FROM \"person\" AS \"p\" LEFT JOIN \"sale\" AS \"s\" ON \"p\".\"id\" = \"s\".\"person\"",
+  )
+
+  let sq_db = @exec.MockExecutor::new(dialect=Sqlite)
+  sq_db.push_rows(
+    [
+      @exec.Row::from_values(
+        ["customer", "amount", "note", "safe_note"],
+        [Text("alice"), Int64(50L), Null, Text("none")],
+      ),
+      @exec.Row::from_values(
+        ["customer", "amount", "note", "safe_note"],
+        [Text("carol"), Null, Null, Text("none")],
+      ),
+    ],
+  )
+  let left_rows = left_q.fetch_all(sq_db)
+  assert_eq(left_rows.length(), 2)
+  assert_eq(left_rows[0].amount, Some(50L))
+  assert_eq(left_rows[0].note, None)
+  assert_eq(left_rows[0].safe_note, "none")
+  assert_eq(left_rows[1].customer, "carol")
+  assert_eq(left_rows[1].amount, None)
+
+  // RIGHT JOIN, FULL JOIN, CROSS JOIN
+  let right_q = people.right_join(sales, (p, s) => p.id.eq(s.person))
+  assert_true(right_q.render(Postgres).sql.contains("RIGHT JOIN"))
+  db.push_rows(
+    [
+      @exec.Row::from_values(
+        ["id", "name", "id", "person", "amount"],
+        [Null, Null, Int64(202L), Int64(99L), Int64(15L)],
+      ),
+    ],
+  )
+  let (rp, rs) = right_q.fetch_one(db)
+  assert_eq(rp.id, None)
+  assert_eq(rs.amount, 15L)
+
+  let full_q = people.full_join(sales, (p, s) => p.id.eq(s.person))
+  assert_true(full_q.render(Postgres).sql.contains("FULL JOIN"))
+  db.push_rows(
+    [
+      @exec.Row::from_values(
+        ["id", "name", "id", "person", "amount"],
+        [Int64(3L), Text("dave"), Null, Null, Null],
+      ),
+    ],
+  )
+  let (fp, fs) = full_q.fetch_one(db)
+  assert_eq(fp.name, Some("dave"))
+  assert_eq(fs.id, None)
+
+  let cross_q = people.cross_join(depts)
+  assert_true(cross_q.render(Postgres).sql.contains("CROSS JOIN"))
+
+  // 3-table join (Employee, Sale, Dept — all 3 share `id : Int64`!)
+  let emps = @row.from[Employee]("employee", alias_="e")
+  let three_way = emps.inner_join(sales, (e, s) => e.id.eq(s.person)).left_join(
+    depts,
+    (e, _s, d) => e.dept_id.eq(d.id),
+  ).filter((_e, s, _d) => s.amount.ge(10L)).select(
+    (e, s, d) => #(
+      emp_id = e.id,
+      sale_id = s.id,
+      dept = d.title,
+      amount = s.amount,
+    ),
+  )
+  three_way.verify()
+  assert_eq(
+    three_way.render(Postgres).sql,
+    "SELECT \"e\".\"id\" AS \"emp_id\", \"s\".\"id\" AS \"sale_id\", \"d\".\"title\" AS \"dept\", \"s\".\"amount\" FROM \"employee\" AS \"e\" INNER JOIN \"sale\" AS \"s\" ON \"e\".\"id\" = \"s\".\"person\" LEFT JOIN \"dept\" AS \"d\" ON \"e\".\"dept_id\" = \"d\".\"id\" WHERE \"s\".\"amount\" >= $1",
+  )
+
+  // Self-join with cross-nullability `e.manager_id : Int64?` == `m.id : Int64`
+  let mgrs = @row.from[Employee]("employee", alias_="m")
+  let org = emps.left_join(mgrs, (e, m) => e.manager_id.eq(m.id)).select(
+    (e, m) => #(employee = e.name, manager = m.name),
+  )
+  org.verify()
+  assert_eq(
+    org.render(Postgres).sql,
+    "SELECT \"e\".\"name\" AS \"employee\", \"m\".\"name\" AS \"manager\" FROM \"employee\" AS \"e\" LEFT JOIN \"employee\" AS \"m\" ON \"e\".\"manager_id\" = \"m\".\"id\"",
+  )
+
+  // Unaliased join auto-qualifies with table names (`"person"."id" = "sale"."person"`)
+  let auto_q = @row.from[Person]("person").inner_join(
+    @row.from[Sale]("sale"),
+    (p, s) => p.id.eq(s.person),
+  ).select((p, s) => #(customer = p.name, amount = s.amount))
+  auto_q.verify()
+  assert_eq(
+    auto_q.render(Postgres).sql,
+    "SELECT \"person\".\"name\" AS \"customer\", \"sale\".\"amount\" FROM \"person\" INNER JOIN \"sale\" ON \"person\".\"id\" = \"sale\".\"person\"",
+  )
+}
+
+///|
+test "row: Details, Ranking (GROUP BY/HAVING), and Overall (subquery + CTE + group_all)" {
+  let people = @row.from[Person]("person", alias_="p")
+  let sales = @row.from[Sale]("sale", alias_="s")
+
+  // 1. Details: LEFT JOIN + sort by unprojected p.id, s.id + nullable amount
+  let details = people.left_join(sales, (p, s) => p.id.eq(s.person)).order_by(
+    (p, s) => [p.id.asc(), s.id.asc()],
+  ).select((p, s) => #(customer = p.name, amount = s.amount))
+  details.verify()
+  assert_eq(
+    details.render(Sqlite).sql,
+    "SELECT \"p\".\"name\" AS \"customer\", \"s\".\"amount\" FROM \"person\" AS \"p\" LEFT JOIN \"sale\" AS \"s\" ON \"p\".\"id\" = \"s\".\"person\" ORDER BY \"p\".\"id\" ASC, \"s\".\"id\" ASC",
+  )
+
+  let db = @exec.MockExecutor::new(dialect=Sqlite)
+  db.push_rows(
+    [
+      @exec.Row::from_values(
+        ["customer", "amount"],
+        [Text("alice"), Int64(10L)],
+      ),
+      @exec.Row::from_values(["customer", "amount"], [Text("carol"), Null]),
+    ],
+  )
+  let detail_rows = details.fetch_all(db)
+  assert_eq(detail_rows.length(), 2)
+  assert_eq(detail_rows[0].customer, "alice")
+  assert_eq(detail_rows[0].amount, Some(10L))
+  assert_eq(detail_rows[1].customer, "carol")
+  assert_eq(detail_rows[1].amount, None)
+
+  // 2. Ranking: INNER JOIN + WHERE + GROUP BY + HAVING + SELECT + ORDER BY + LIMIT
+  let ranking = people.inner_join(sales, (p, s) => p.id.eq(s.person)).filter(
+    (_p, s) => s.amount.ge(5L),
+  ).group_by((p, _s) => #(id = p.id, name = p.name)).having(
+    (g, _p, _s) => @row.count_all().gt(0L).and_(g.name.is_not_null()),
+  ).select(
+    (g, _p, s) => #(
+      customer = g.name,
+      total = s.amount.sum(),
+      sales = @row.count_all(),
+    ),
+  ).order_by(r => [r.total.desc()]).limit(2L)
+  ranking.verify()
+  assert_eq(
+    ranking.render(Sqlite).sql,
+    "SELECT \"p\".\"name\" AS \"customer\", SUM(\"s\".\"amount\") AS \"total\", COUNT(*) AS \"sales\" FROM \"person\" AS \"p\" INNER JOIN \"sale\" AS \"s\" ON \"p\".\"id\" = \"s\".\"person\" WHERE \"s\".\"amount\" >= ?1 GROUP BY \"p\".\"id\", \"p\".\"name\" HAVING COUNT(*) > ?2 AND \"p\".\"name\" IS NOT NULL ORDER BY \"total\" DESC LIMIT ?3",
+  )
+
+  db.push_rows(
+    [
+      @exec.Row::from_values(
+        ["customer", "total", "sales"],
+        [Text("alice"), Int64(18L), Int64(2L)],
+      ),
+      @exec.Row::from_values(
+        ["customer", "total", "sales"],
+        [Text("bob"), Int64(13L), Int64(1L)],
+      ),
+    ],
+  )
+  let rank_rows = ranking.fetch_all(db)
+  assert_eq(rank_rows.length(), 2)
+  assert_eq(rank_rows[0].customer, "alice")
+  assert_eq(rank_rows[0].total, 18L)
+  assert_eq(rank_rows[0].sales, 2L)
+
+  // 3a. Overall via derived-table subquery + group_all (zero unused `g`!)
+  let overall_sub = @row.subquery(ranking, "ranked").group_all().select(
+    r => #(average = r.total.avg_opt(), customers = @row.count_all()),
+  )
+  overall_sub.verify()
+  assert_eq(
+    overall_sub.render(Sqlite).sql,
+    "SELECT AVG(\"ranked\".\"total\") AS \"average\", COUNT(*) AS \"customers\" FROM (SELECT \"p\".\"name\" AS \"customer\", SUM(\"s\".\"amount\") AS \"total\", COUNT(*) AS \"sales\" FROM \"person\" AS \"p\" INNER JOIN \"sale\" AS \"s\" ON \"p\".\"id\" = \"s\".\"person\" WHERE \"s\".\"amount\" >= ?1 GROUP BY \"p\".\"id\", \"p\".\"name\" HAVING COUNT(*) > ?2 AND \"p\".\"name\" IS NOT NULL ORDER BY \"total\" DESC LIMIT ?3) AS \"ranked\"",
+  )
+
+  db.push_rows(
+    [
+      @exec.Row::from_values(
+        ["average", "customers"],
+        [Float64(15.5), Int64(2L)],
+      ),
+    ],
+  )
+  let ov = overall_sub.fetch_one(db)
+  assert_eq(ov.average, Some(15.5))
+  assert_eq(ov.customers, 2L)
+
+  // 3b. Overall via WITH CTE + group_all
+  let overall_cte = @row.with_cte(
+    ranking,
+    "ranked",
+    fn(ranked) {
+      ranked.group_all().select(
+        r => #(average = r.total.avg_opt(), customers = @row.count_all()),
+      )
+    },
+  )
+  overall_cte.verify()
+  assert_true(
+    overall_cte.render(Postgres).sql.has_prefix("WITH \"ranked\" AS (SELECT"),
+  )
+  assert_true(overall_cte.render(Postgres).sql.contains("FROM \"ranked\""))
+}
+
+///|
+test "row: arithmetic, AggCol expressions, CASE WHEN, window functions, BETWEEN, IN, LIKE, CONCAT, and @dsl interop" {
+  let people = @row.from[Person]("person", alias_="p")
+  let sales = @row.from[Sale]("sale", alias_="s")
+
+  // Native +, -, *, /, -x and unified .add/.mul + CASE WHEN + window .over(...)
+  let enriched = people.inner_join(sales, (p, s) => p.id.eq(s.person)).filter(
+    (p, s) => s.amount.between(5L, 500L).and_(
+      p.name.in_vals(["alice", "bob"]),
+    ).and_(p.name.ilike("a%").or_(p.name.eq("bob"))),
+  ).select(
+    (p, s) => #(
+      label = p.name.concat("!"),
+      doubled = s.amount + s.amount,
+      plus_fee = s.amount.add(10L),
+      tier = @row.case_().when(s.amount.ge(100L), "high").when(
+        s.amount.ge(10L),
+        "mid",
+      ).else_("low"),
+      opt_tier = @row.case_().when(s.amount.ge(100L), "vip").end(),
+      rn = @row.row_number().over(
+        partition_by=[p.id.to_ast()],
+        order_by=[s.amount.desc()],
+      ),
+    ),
+  )
+  enriched.verify()
+  let sql = enriched.render(Postgres).sql
+  assert_true(sql.contains("CASE WHEN"))
+  assert_true(sql.contains("ROW_NUMBER() OVER"))
+  assert_true(sql.contains("BETWEEN"))
+  assert_true(sql.contains("IN ($"))
+  assert_true(sql.contains("ILIKE"))
+
+  // AggCol arithmetic (`s.amount.add(1L).sum()`) + @row.count_all()
+  let agg_arith = sales.group_by(s => #(person = s.person)).select(
+    (g, s) => #(
+      person = g.person,
+      adjusted = s.amount.add(1L).sum(),
+      cnt = @row.count_all(),
+    ),
+  )
+  agg_arith.verify()
+  assert_eq(
+    agg_arith.render(Postgres).sql,
+    "SELECT \"s\".\"person\", SUM(\"s\".\"amount\" + $1) AS \"adjusted\", COUNT(*) AS \"cnt\" FROM \"sale\" AS \"s\" GROUP BY \"s\".\"person\"",
+  )
+}
+
+///|
+test "row: lexical correlated EXISTS, scalar/IN subqueries, and set operations" {
+  let people = @row.from[Person]("person", alias_="p")
+  let sales = @row.from[Sale]("sale", alias_="s")
+
+  // Chained where_exists & where_not_exists
+  let buyers = people.where_exists(
+    sales,
+    (p, s) => s.person.eq(p.id).and_(s.amount.ge(10L)),
+  )
+  buyers.verify()
+  assert_eq(
+    buyers.render(Postgres).sql,
+    "SELECT \"p\".\"id\", \"p\".\"name\" FROM \"person\" AS \"p\" WHERE EXISTS (SELECT \"s\".\"id\", \"s\".\"person\", \"s\".\"amount\" FROM \"sale\" AS \"s\" WHERE \"s\".\"person\" = \"p\".\"id\" AND \"s\".\"amount\" >= $1)",
+  )
+
+  let inactive = people.where_not_exists(sales, (p, s) => s.person.eq(p.id))
+  inactive.verify()
+  assert_true(inactive.render(Postgres).sql.contains("NOT EXISTS"))
+
+  // Composable @row.exists inside OR
+  let vip_or_buyer = people.filter(
+    p => p.name.eq("alice").or_(@row.exists(sales, s => s.person.eq(p.id))),
+  )
+  vip_or_buyer.verify()
+  assert_true(vip_or_buyer.render(Postgres).sql.contains("OR EXISTS"))
+
+  // Scalar and IN subqueries via closures
+  let active_sellers = sales.filter(s => s.amount.ge(10L)).as_subquery(
+    s => s.person,
+  )
+  let top_buyers = people.filter(p => p.id.in_subquery(active_sellers))
+  top_buyers.verify()
+  assert_eq(
+    top_buyers.render(Postgres).sql,
+    "SELECT \"p\".\"id\", \"p\".\"name\" FROM \"person\" AS \"p\" WHERE \"p\".\"id\" IN (SELECT \"s\".\"person\" FROM \"sale\" AS \"s\" WHERE \"s\".\"amount\" >= $1)",
+  )
+
+  let max_sale = sales.as_scalar_subquery(s => s.amount.max())
+  let top_sales = sales.filter(s => s.amount.eq(max_sale))
+  top_sales.verify()
+  assert_eq(
+    top_sales.render(Sqlite).sql,
+    "SELECT \"s\".\"id\", \"s\".\"person\", \"s\".\"amount\" FROM \"sale\" AS \"s\" WHERE \"s\".\"amount\" = (SELECT MAX(\"s\".\"amount\") FROM \"sale\" AS \"s\" LIMIT ?1)",
+  )
+
+  // Set operations (UNION, UNION ALL, INTERSECT, EXCEPT)
+  let a_people = people.filter(p => p.name.like("a%"))
+  let b_people = people.filter(p => p.name.like("b%"))
+  let union_q = a_people.union(b_people)
+  union_q.verify()
+  assert_true(union_q.render(Postgres).sql.contains("UNION"))
+  assert_true(
+    a_people.union_all(b_people).render(Postgres).sql.contains("UNION ALL"),
+  )
+  assert_true(
+    a_people.intersect(b_people).render(Postgres).sql.contains("INTERSECT"),
+  )
+  assert_true(a_people.except(b_people).render(Postgres).sql.contains("EXCEPT"))
+}
+
+///|
+test "row: closure DML (insert, update_patch, delete_where), from_flattened, and decode error propagation" {
+  // insert_struct & insert_row
+  let ins = @row.insert_struct("person", Person::{ id: 4L, name: "dave", })
+  let ins_pg = ins.render(Postgres)
+  assert_eq(
+    ins_pg.sql,
+    "INSERT INTO \"person\" (\"id\", \"name\") VALUES ($1, $2)",
+  )
+  assert_eq(ins_pg.params, [Int64(4L), Text("dave")])
+
+  // update_patch with typed closure WHERE
+  let upd = @row.update_patch[Person](
+    "person",
+    #(id = None, name = Some("alice_v2")),
+    p => p.id.eq(1L),
+  )
+  let upd_pg = upd.render(Postgres)
+  assert_eq(upd_pg.sql, "UPDATE \"person\" SET \"name\" = $1 WHERE \"id\" = $2")
+  assert_eq(upd_pg.params, [Text("alice_v2"), Int64(1L)])
+
+  // delete_where with typed closure WHERE
+  let del = @row.delete_where[Person](
+    "person",
+    p => p.id.eq(4L).and_(p.name.eq("dave")),
+  )
+  let del_pg = del.render(Postgres)
+  assert_eq(
+    del_pg.sql,
+    "DELETE FROM \"person\" WHERE \"id\" = $1 AND \"name\" = $2",
+  )
+  assert_eq(del_pg.params, [Int64(4L), Text("dave")])
+
+  // from_flattened & insert_flattened
+  let flat_q = @row.from_flattened[#(
+    id : Int64,
+    addr : #(city : String, zip : String),
+  ), "_"]("contacts", alias_="c").filter(c => c.addr_city.eq("NYC"))
+  flat_q.verify()
+  assert_eq(flat_q.column_names(), ["id", "addr_city", "addr_zip"])
+  assert_eq(
+    flat_q.render(Postgres).sql,
+    "SELECT \"c\".\"id\", \"c\".\"addr_city\", \"c\".\"addr_zip\" FROM \"contacts\" AS \"c\" WHERE \"c\".\"addr_city\" = $1",
+  )
+
+  let flat_ins = @row.insert_flattened["_"](
+    "contacts",
+    #(id = 1L, addr = #(city = "NYC", zip = "10001")),
+  )
+  assert_eq(
+    flat_ins.render(Postgres).sql,
+    "INSERT INTO \"contacts\" (\"id\", \"addr_city\", \"addr_zip\") VALUES ($1, $2, $3)",
+  )
+
+  // DecodeError propagation on decode_struct_cursor
+  let bad_row = @exec.Row::from_values(
+    ["id", "name", "email", "secret"],
+    [Text("not-an-int"), Text("ada"), Text("a@b"), Text("pw")],
+  )
+  let mut caught_mismatch = false
+  try {
+    let _ : User = @row.decode_struct_cursor[User](bad_row)
+  } catch {
+    @exec.TypeMismatch(column="id", expected="Int64", actual="String") =>
+      caught_mismatch = true
+    _ => ()
+  }
+  assert_true(caught_mismatch)
+}
+
+///|
+test "row: KindLub, pick/drop, All[ToSql], assoc-type ParamSlot binders, and using Session" {
+  // 1. Compile-time KindLub Match Type (Scalar < Col < Agg < Win, including Combined)
+  let lub_agg : @row.KindLub[@dsl.Combined[@dsl.Col, @dsl.Agg], @dsl.Scalar] = @dsl.Agg::{ }
+  let lub_win : @row.KindLub[@dsl.Col, @dsl.Combined[@dsl.Agg, @dsl.Win]] = @dsl.Win::{ }
+  assert_eq(@dsl.SqlKind::kind_name(lub_agg), "aggregate")
+  assert_eq(@dsl.SqlKind::kind_name(lub_win), "window")
+
+  // 2. Compile-time @tuple.Pick / @tuple.Drop column projection and omission
+  let users = @row.from[User]("users", alias_="u")
+  let public_q = users.drop[("secret",)]()
+  public_q.verify()
+  assert_eq(public_q.column_names(), ["id", "name", "email"])
+  assert_eq(
+    public_q.render(Postgres).sql,
+    "SELECT \"u\".\"id\", \"u\".\"name\", \"u\".\"email\" FROM \"users\" AS \"u\"",
+  )
+
+  let picked_q = users.pick[("name", "email")]()
+  picked_q.verify()
+  assert_eq(picked_q.column_names(), ["name", "email"])
+  assert_eq(
+    picked_q.render(Postgres).sql,
+    "SELECT \"u\".\"name\", \"u\".\"email\" FROM \"users\" AS \"u\"",
+  )
+
+  // 3. All[R, @exec.ToSql] compile-time bindability proof on insert_checked_row
+  let checked_ins = @row.insert_checked_row(
+    "person",
+    #(id = 9L, name = "grace"),
+  )
+  let checked_sql = checked_ins.render(Postgres)
+  assert_eq(
+    checked_sql.sql,
+    "INSERT INTO \"person\" (\"id\", \"name\") VALUES ($1, $2)",
+  )
+  assert_eq(checked_sql.params, [Int64(9L), Text("grace")])
+
+  // 4. Assoc-type SqlParamSlot projected inside Match Types + Fn[ParamExprs[Spec], RowQuery[S]]
+  let spec = #(
+    min_amount = @row.Int64Slot::{ },
+    customer = @row.StringSlot::{ },
+  )
+  let people = @row.from[Person]("person", alias_="p")
+  let sales = @row.from[Sale]("sale", alias_="s")
+  let bound_q = @row.bind_params(
+    spec,
+    #(min_amount = 25L, customer = "alice"),
+    (min_amt, target_name) => people.inner_join(
+      sales,
+      (p, s) => p.id.eq(s.person),
+    ).filter(
+      (p, s) => s.amount.ge(min_amt).and_(p.name.eq(target_name)),
+    ).select((p, s) => #(customer = p.name, amount = s.amount)),
+  )
+  bound_q.verify()
+  let bound_sql = bound_q.render(Postgres)
+  assert_eq(
+    bound_sql.sql,
+    "SELECT \"p\".\"name\" AS \"customer\", \"s\".\"amount\" FROM \"person\" AS \"p\" INNER JOIN \"sale\" AS \"s\" ON \"p\".\"id\" = \"s\".\"person\" WHERE \"s\".\"amount\" >= $1 AND \"p\".\"name\" = $2",
+  )
+  assert_eq(bound_sql.params, [Int64(25L), Text("alice")])
+
+  // bind_values with Fn[ParamValues[Spec], Out]
+  let summary = @row.bind_values(
+    spec,
+    #(min_amount = 100L, customer = "bob"),
+    (min_amt, cname) => "\{cname}>=\{min_amt}",
+  )
+  assert_eq(summary, "bob>=100")
+
+  // 5. Cross-package using / given @exec.Session runners
+  let mock = @exec.MockExecutor::new(dialect=Postgres)
+  mock.push_rows(
+    [
+      @exec.Row::from_values(
+        ["customer", "amount"],
+        [Text("alice"), Int64(42L)],
+      ),
+    ],
+  )
+  mock.push_rows(
+    [
+      @exec.Row::from_values(
+        ["customer", "amount"],
+        [Text("alice"), Int64(42L)],
+      ),
+    ],
+  )
+  mock.push_rows([])
+  given _db : @exec.Session = @exec.Session::new(mock)
+  let fetched = @row.fetch_all_using(bound_q)
+  assert_eq(fetched.length(), 1)
+  assert_eq(fetched[0].customer, "alice")
+  assert_eq(fetched[0].amount, 42L)
+  let single = @row.fetch_one_using(bound_q)
+  assert_eq(single.customer, "alice")
+  let empty = @row.fetch_opt_using(bound_q)
+  assert_true(empty is None)
+}
+
+///|
+struct ScaledDollars {
+  dollars : Int64
+}
+
+///|
+#warnings("-unused_type_declaration-struct_never_constructed")
+struct ScaledCentsSlot {}
+
+///|
+impl @row.SqlParamSlot for ScaledCentsSlot {
+  type Value = ScaledDollars
+  fn encode_slot(_self, v) {
+    Int64(v.dollars * 100L)
+  }
+}
+
+///|
+test "custom SqlParamSlot invokes encode_slot without ToSql on Value" {
+  let spec = #(min_cents = ScaledCentsSlot::{ }, label = @row.StringSlot::{ })
+  let sales = @row.from[Sale]("sale", alias_="s")
+  let q = @row.bind_params(
+    spec,
+    #(min_cents = ScaledDollars::{ dollars: 25L, }, label = "vip"),
+    (min_cents, target_label) => sales.filter(
+      _s => min_cents.eq(min_cents).and_(target_label.eq(target_label)),
+    ).select(s => #(id = s.id, scaled = min_cents)),
+  )
+  let rendered = q.render(Postgres)
+  assert_eq(
+    rendered.sql,
+    "SELECT \"s\".\"id\", $1 AS \"scaled\" FROM \"sale\" AS \"s\" WHERE $2 = $3 AND $4 = $5",
+  )
+  assert_eq(
+    rendered.params,
+    [Int64(2500L), Int64(2500L), Int64(2500L), Text("vip"), Text("vip")],
+  )
+}

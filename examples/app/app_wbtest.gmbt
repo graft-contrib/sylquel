@@ -1,0 +1,114 @@
+///|
+test "dialect-agnostic select! and sql$| dispatch across Postgres, SQLite, and MySQL" {
+  // One `select!` definition renders statically for all 3 dialects
+  assert_true(EngAccounts::sql(dialect=Postgres).contains("$1"))
+  assert_true(EngAccounts::sql(dialect=Sqlite).contains("?1"))
+  assert_true(EngAccounts::sql(dialect=Mysql).contains("`a`.`id` >= ?"))
+
+  // Runs directly against Postgres and SQLite executors without changing the query
+  let pg = @sylquel.MockExecutor::new(dialect=Postgres)
+  pg.push_rows(
+    [
+      @sylquel.Row::from_values(
+        ["id", "name", "team"],
+        [Int64(42L), Text("alice"), Text("eng")],
+      ),
+    ],
+  )
+  assert_eq(
+    EngAccounts::all(pg, min_id=10L),
+    [{ id: 42L, name: "alice", team: Some("eng"), }],
+  )
+  assert_eq(pg.last_sql().unwrap().params, [Int64(10L)])
+
+  let sq = @sylquel.MockExecutor::new(dialect=Sqlite)
+  sq.push_rows(
+    [
+      @sylquel.Row::from_values(
+        ["id", "name", "team"],
+        [Int64(7L), Text("bob"), Null],
+      ),
+    ],
+  )
+  assert_eq(
+    EngAccounts::all(sq, min_id=1L),
+    [{ id: 7L, name: "bob", team: None, }],
+  )
+  assert_true(sq.last_sql().unwrap().sql.contains("?1"))
+
+  // Dialect-agnostic inline `sql$|` lowers ILIKE per executor dialect
+  pg.push_rows(
+    [
+      @sylquel.Row::from_values(
+        ["id", "name", "dept", "secret"],
+        [Int64(1L), Text("alice"), Text("eng"), Text("s1")],
+      ),
+    ],
+  )
+  sq.push_rows(
+    [
+      @sylquel.Row::from_values(
+        ["id", "name", "dept", "secret"],
+        [Int64(2L), Text("bob"), Text("ops"), Text("s2")],
+      ),
+    ],
+  )
+  given db_pg : @sylquel.Session = @sylquel.Session::new(pg)
+  assert_eq(
+    @sylquel.run_opt(search_accounts("a%")),
+    Some({ id: 1L, name: "alice", dept: "eng", secret: "s1", }),
+  )
+  assert_true(pg.last_sql().unwrap().sql.contains("ILIKE $1"))
+
+  let sq_sess = @sylquel.Session::new(sq)
+  assert_eq(
+    sq_sess.fetch_opt(search_accounts("b%")),
+    Some({ id: 2L, name: "bob", dept: "ops", secret: "s2", }),
+  )
+  assert_true(
+    sq.last_sql().unwrap().sql.contains("LOWER(\"name\") LIKE LOWER(?1)"),
+  )
+}
+
+///|
+test "sylquel/row Drop, Patch DML, and ambient using/given Session" {
+  let pg = @sylquel.MockExecutor::new(dialect=Postgres)
+  given _db : @sylquel.Session = @sylquel.Session::new(pg)
+
+  pg.push_rows(
+    [
+      @sylquel.Row::from_values(
+        ["id", "name", "dept"],
+        [Int64(42L), Text("alice"), Text("eng")],
+      ),
+    ],
+  )
+  let rows = public_accounts(10L)
+  assert_eq(rows.length(), 1)
+  assert_eq(rows[0].id, 42L)
+  assert_eq(rows[0].name, "alice")
+  assert_eq(rows[0].dept, "eng")
+  assert_eq(
+    pg.last_sql().unwrap().sql,
+    "SELECT \"a\".\"id\", \"a\".\"name\", \"a\".\"dept\" FROM \"accounts\" AS \"a\" WHERE \"a\".\"id\" >= $1 ORDER BY \"a\".\"id\" ASC",
+  )
+
+  pg.push_affected(1UL)
+  assert_eq(rename_account(42L, "ada"), 1UL)
+  let upd = pg.last_sql().unwrap()
+  assert_eq(upd.sql, "UPDATE \"accounts\" SET \"name\" = $1 WHERE \"id\" = $2")
+  assert_eq(upd.params, [Text("ada"), Int64(42L)])
+
+  pg.push_rows(
+    [
+      @sylquel.Row::from_values(
+        ["id", "name", "dept", "secret"],
+        [Int64(42L), Text("ada"), Text("eng"), Text("top")],
+      ),
+    ],
+  )
+  assert_eq(
+    find_account(42L),
+    Some({ id: 42L, name: "ada", dept: "eng", secret: "top", }),
+  )
+}

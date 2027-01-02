@@ -1,0 +1,16 @@
+import {
+  "graft-contrib/sylquel",
+  "graft-contrib/sylquel/ast",
+  "graft-contrib/sylquel/dsl",
+  "graft-contrib/sylquel/exec",
+  "graft-contrib/sylquel/row",
+  "graft-contrib/sylquel/sqlite",
+}
+
+pkgtype(kind: "executable")
+
+supported_targets = "native"
+
+options(
+  link: { "native": { "cc-link-flags": "-lsqlite3" } },
+)

@@ -1,0 +1,482 @@
+///|
+/// Error raised when parsing SQL text fails.
+#derive(Eq, Debug)
+pub suberror SqlParseError {
+  SqlParseError(pos~ : Int32, message~ : String)
+}
+
+///|
+pub impl Show for SqlParseError with fn output(self, logger) {
+  match self {
+    SqlParseError(pos~, message~) =>
+      logger.write_string("SQL parse error at \{pos}: \{message}")
+  }
+}
+
+///|
+/// Token classification emitted by `SqlLexer`.
+#derive(Eq, Debug)
+pub(all) enum SqlTokKind {
+  Ident(String)
+  QuotedIdent(String)
+  Str(String)
+  IntLit(Int64)
+  FloatLit(Double)
+  Placeholder(Int32)
+  NamedParam(String)
+  Comment
+  LParen
+  RParen
+  Comma
+  Dot
+  Star
+  Plus
+  Minus
+  Slash
+  Percent
+  Eq
+  Ne
+  Lt
+  Le
+  Gt
+  Ge
+  Concat
+  Semi
+  Eof
+}
+
+///|
+/// Spanned SQL token carrying UTF-16 code-unit bounds `[start, end)`.
+#derive(Eq, Debug)
+pub(all) struct SqlTok {
+  kind : SqlTokKind
+  start : Int32
+  end : Int32
+}
+
+///|
+fn make_tok(kind : SqlTokKind, start : Int32, end : Int32) -> SqlTok {
+  { kind, start, end, }
+}
+
+///|
+fn is_ascii_alpha(cu : Int) -> Bool {
+  (cu >= 0x41 && cu <= 0x5a) || (cu >= 0x61 && cu <= 0x7a) || cu == 0x5f
+}
+
+///|
+fn is_ascii_digit(cu : Int) -> Bool {
+  cu >= 0x30 && cu <= 0x39
+}
+
+///|
+fn is_ident_cont(cu : Int) -> Bool {
+  is_ascii_alpha(cu) || is_ascii_digit(cu)
+}
+
+///|
+fn utf16_scalar_end(s : String, i : Int32) -> Int32 {
+  let len = s.length()
+  if i >= len {
+    return len
+  }
+  let cu = s.code_unit_at(i).to_int()
+  if cu >= 0xd800 &&
+    cu <= 0xdbff &&
+    i + 1 < len &&
+    s.code_unit_at(i + 1).to_int() >= 0xdc00 &&
+    s.code_unit_at(i + 1).to_int() <= 0xdfff {
+    i + 2
+  } else {
+    i + 1
+  }
+}
+
+///|
+fn upper_ascii(s : String) -> String {
+  let buf = StringBuilder()
+  let len = s.length()
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = s.code_unit_at(i).to_int()
+    if cu >= 0x61 && cu <= 0x7a {
+      buf.write_char((cu - 32).unsafe_to_char())
+      i += 1
+    } else {
+      let run_start = i
+      i += 1
+      while i < len {
+        let next_cu = s.code_unit_at(i).to_int()
+        if next_cu >= 0x61 && next_cu <= 0x7a {
+          break
+        }
+        i += 1
+      }
+      buf.write_view(s.clamped_view(start=run_start, end=i))
+    }
+  }
+  buf.to_string()
+}
+
+///|
+/// Pull-based SQL lexer preserving exact UTF-16 code-unit spans.
+///
+/// On lexical errors, `SqlLexer::next` advances `pos()` past the offending
+/// UTF-16 scalar (or to end-of-input for unterminated strings/block comments)
+/// before raising `SqlParseError`, guaranteeing monotone progress for callers
+/// that catch and continue scanning.
+struct SqlLexer {
+  src : String
+  len : Int32
+  mut pos : Int32
+  mut next_qmark : Int32
+  include_comments : Bool
+}
+
+///|
+/// Creates a new pull-based SQL lexer over `src`.
+pub fn SqlLexer::new(
+  src : String,
+  include_comments~ : Bool = false,
+) -> SqlLexer {
+  { src, len: src.length(), pos: 0, next_qmark: 1, include_comments, }
+}
+
+///|
+/// Returns the current UTF-16 code-unit cursor offset in the input string.
+pub fn SqlLexer::pos(self : SqlLexer) -> Int32 {
+  self.pos
+}
+
+///|
+/// Reads the next SQL token from the input, or `Eof` at end-of-input.
+///
+/// Advances `self.pos` past the offending scalar (or to end-of-input for
+/// unterminated literals and block comments) before raising `SqlParseError`.
+pub fn SqlLexer::next(self : SqlLexer) -> SqlTok raise SqlParseError {
+  let src = self.src
+  let len = self.len
+  while self.pos < len {
+    let i = self.pos
+    let cu = src.code_unit_at(i).to_int()
+    if cu == 0x20 || cu == 0x09 || cu == 0x0a || cu == 0x0d {
+      self.pos = i + 1
+      continue
+    }
+    if cu == 0x2d && i + 1 < len && src.code_unit_at(i + 1).to_int() == 0x2d {
+      let mut j = i + 2
+      while j < len && src.code_unit_at(j).to_int() != 0x0a {
+        j += 1
+      }
+      self.pos = j
+      if self.include_comments {
+        return make_tok(.Comment, i, j)
+      }
+      continue
+    }
+    if cu == 0x2f && i + 1 < len && src.code_unit_at(i + 1).to_int() == 0x2a {
+      let mut j = i + 2
+      let mut closed = false
+      while j + 1 < len {
+        if src.code_unit_at(j).to_int() == 0x2a && src.code_unit_at(j + 1).to_int() == 0x2f {
+          j += 2
+          closed = true
+          break
+        }
+        j += 1
+      }
+      if !closed {
+        self.pos = len
+        raise SqlParseError(pos=i, message="unterminated block comment")
+      }
+      self.pos = j
+      if self.include_comments {
+        return make_tok(.Comment, i, j)
+      }
+      continue
+    }
+    let start = i
+    if cu == 0x27 {
+      let mut j = i + 1
+      let mut run_start = j
+      let buf = StringBuilder()
+      let mut closed = false
+      while j < len {
+        let ch = src.code_unit_at(j).to_int()
+        if ch == 0x27 {
+          if j > run_start {
+            buf.write_view(src.clamped_view(start=run_start, end=j))
+          }
+          if j + 1 < len && src.code_unit_at(j + 1).to_int() == 0x27 {
+            buf.write_char('\'')
+            j += 2
+            run_start = j
+          } else {
+            j += 1
+            closed = true
+            break
+          }
+        } else {
+          j += 1
+        }
+      }
+      if !closed {
+        self.pos = len
+        raise SqlParseError(pos=start, message="unterminated string literal")
+      }
+      self.pos = j
+      return make_tok(.Str(buf.to_string()), start, j)
+    }
+    if cu == 0x22 || cu == 0x60 {
+      let q = cu
+      let q_char : Char = if q == 0x22 { '"' } else { '`' }
+      let mut j = i + 1
+      let mut run_start = j
+      let buf = StringBuilder()
+      let mut closed = false
+      while j < len {
+        let ch = src.code_unit_at(j).to_int()
+        if ch == q {
+          if j > run_start {
+            buf.write_view(src.clamped_view(start=run_start, end=j))
+          }
+          if j + 1 < len && src.code_unit_at(j + 1).to_int() == q {
+            buf.write_char(q_char)
+            j += 2
+            run_start = j
+          } else {
+            j += 1
+            closed = true
+            break
+          }
+        } else {
+          j += 1
+        }
+      }
+      if !closed {
+        self.pos = len
+        raise SqlParseError(pos=start, message="unterminated quoted identifier")
+      }
+      self.pos = j
+      return make_tok(.QuotedIdent(buf.to_string()), start, j)
+    }
+    if cu == 0x24 {
+      let mut j = i + 1
+      let dstart = j
+      while j < len && is_ascii_digit(src.code_unit_at(j).to_int()) {
+        j += 1
+      }
+      self.pos = j
+      if j == dstart {
+        raise SqlParseError(pos=start, message="expected digits after '$'")
+      }
+      let num_s = src.clamped_view(start=dstart, end=j).to_owned()
+      let idx = @string.parse_int(num_s) catch {
+        _ =>
+          raise SqlParseError(
+            pos=start,
+            message="invalid parameter placeholder '$\{num_s}'",
+          )
+      }
+      if idx <= 0 {
+        raise SqlParseError(
+          pos=start,
+          message="parameter placeholder index must be >= 1",
+        )
+      }
+      return make_tok(.Placeholder(idx), start, j)
+    }
+    if cu == 0x3f {
+      let mut j = i + 1
+      let dstart = j
+      while j < len && is_ascii_digit(src.code_unit_at(j).to_int()) {
+        j += 1
+      }
+      self.pos = j
+      let idx = if j == dstart {
+        let cur = self.next_qmark
+        self.next_qmark += 1
+        cur
+      } else {
+        let num_s = src.clamped_view(start=dstart, end=j).to_owned()
+        let parsed = @string.parse_int(num_s) catch {
+          _ =>
+            raise SqlParseError(
+              pos=start,
+              message="invalid parameter placeholder '?\{num_s}'",
+            )
+        }
+        if parsed <= 0 {
+          raise SqlParseError(
+            pos=start,
+            message="parameter placeholder index must be >= 1",
+          )
+        }
+        parsed
+      }
+      return make_tok(.Placeholder(idx), start, j)
+    }
+    if cu == 0x3a {
+      if i + 1 < len && is_ascii_alpha(src.code_unit_at(i + 1).to_int()) {
+        let nstart = i + 1
+        let mut j = nstart
+        while j < len && is_ident_cont(src.code_unit_at(j).to_int()) {
+          j += 1
+        }
+        self.pos = j
+        let pname = src.clamped_view(start=nstart, end=j).to_owned()
+        return make_tok(.NamedParam(pname), start, j)
+      }
+      self.pos = start + 1
+      raise SqlParseError(pos=start, message="unexpected character ':'")
+    }
+    if is_ascii_digit(cu) {
+      let mut j = i
+      let mut is_float = false
+      while j < len && is_ascii_digit(src.code_unit_at(j).to_int()) {
+        j += 1
+      }
+      if j < len &&
+        src.code_unit_at(j).to_int() == 0x2e &&
+        j + 1 < len &&
+        is_ascii_digit(src.code_unit_at(j + 1).to_int()) {
+        is_float = true
+        j += 1
+        while j < len && is_ascii_digit(src.code_unit_at(j).to_int()) {
+          j += 1
+        }
+      }
+      self.pos = j
+      let raw = src.clamped_view(start~, end=j).to_owned()
+      if is_float {
+        let v = @string.parse_double(raw) catch {
+          _ => raise SqlParseError(pos=start, message="invalid float '\{raw}'")
+        }
+        return make_tok(.FloatLit(v), start, j)
+      } else {
+        let v = @string.parse_int64(raw) catch {
+          _ =>
+            raise SqlParseError(pos=start, message="invalid integer '\{raw}'")
+        }
+        return make_tok(.IntLit(v), start, j)
+      }
+    }
+    if is_ascii_alpha(cu) {
+      let mut j = i + 1
+      while j < len && is_ident_cont(src.code_unit_at(j).to_int()) {
+        j += 1
+      }
+      self.pos = j
+      let word = src.clamped_view(start~, end=j).to_owned()
+      return make_tok(.Ident(word), start, j)
+    }
+    let next_cu : Int = if i + 1 < len { src.code_unit_at(i + 1).to_int() } else { 0 }
+    match cu {
+      0x28 => {
+        self.pos = start + 1
+        return make_tok(.LParen, start, start + 1)
+      }
+      0x29 => {
+        self.pos = start + 1
+        return make_tok(.RParen, start, start + 1)
+      }
+      0x2c => {
+        self.pos = start + 1
+        return make_tok(.Comma, start, start + 1)
+      }
+      0x2e => {
+        self.pos = start + 1
+        return make_tok(.Dot, start, start + 1)
+      }
+      0x2a => {
+        self.pos = start + 1
+        return make_tok(.Star, start, start + 1)
+      }
+      0x2b => {
+        self.pos = start + 1
+        return make_tok(.Plus, start, start + 1)
+      }
+      0x2d => {
+        self.pos = start + 1
+        return make_tok(.Minus, start, start + 1)
+      }
+      0x2f => {
+        self.pos = start + 1
+        return make_tok(.Slash, start, start + 1)
+      }
+      0x25 => {
+        self.pos = start + 1
+        return make_tok(.Percent, start, start + 1)
+      }
+      0x3b => {
+        self.pos = start + 1
+        return make_tok(.Semi, start, start + 1)
+      }
+      0x3d => {
+        self.pos = start + 1
+        return make_tok(.Eq, start, start + 1)
+      }
+      0x3c =>
+        if next_cu == 0x3e {
+          self.pos = start + 2
+          return make_tok(.Ne, start, start + 2)
+        } else if next_cu == 0x3d {
+          self.pos = start + 2
+          return make_tok(.Le, start, start + 2)
+        } else {
+          self.pos = start + 1
+          return make_tok(.Lt, start, start + 1)
+        }
+      0x3e =>
+        if next_cu == 0x3d {
+          self.pos = start + 2
+          return make_tok(.Ge, start, start + 2)
+        } else {
+          self.pos = start + 1
+          return make_tok(.Gt, start, start + 1)
+        }
+      0x21 =>
+        if next_cu == 0x3d {
+          self.pos = start + 2
+          return make_tok(.Ne, start, start + 2)
+        } else {
+          self.pos = start + 1
+          raise SqlParseError(pos=start, message="unexpected character '!'")
+        }
+      0x7c =>
+        if next_cu == 0x7c {
+          self.pos = start + 2
+          return make_tok(.Concat, start, start + 2)
+        } else {
+          self.pos = start + 1
+          raise SqlParseError(pos=start, message="unexpected character '|'")
+        }
+      _ => {
+        let bad_end = utf16_scalar_end(src, start)
+        self.pos = bad_end
+        let bad = src.clamped_view(start~, end=bad_end).to_owned()
+        raise SqlParseError(pos=start, message="unexpected character '\{bad}'")
+      }
+    }
+  }
+  make_tok(.Eof, len, len)
+}
+
+///|
+/// Tokenizes SQL text strictly, failing on the first lexical error.
+pub fn lex_sql(
+  src : String,
+  include_comments~ : Bool = false,
+) -> Array[SqlTok] raise SqlParseError {
+  let lexer = SqlLexer::new(src, include_comments~)
+  let toks : Array[SqlTok] = []
+  while true {
+    let tok = lexer.next()
+    let is_eof = tok.kind is Eof
+    toks.push(tok)
+    if is_eof {
+      break
+    }
+  }
+  toks
+}

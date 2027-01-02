@@ -1,0 +1,871 @@
+///|
+fn parse_dsl_join(
+  lower_kw : String,
+  arg_raw : String,
+  queries : Map[String, ConstQueryInfo],
+  visiting : Array[String],
+  depth : Int32,
+) -> Result[String, String] {
+  let jsql = join_kw_sql(lower_kw)
+  if lower_kw == "cross_join" {
+    return match parse_dsl_from_source(arg_raw, queries, visiting, depth) {
+      Ok(src_sql) => Ok("\{jsql} \{src_sql}")
+      Err(e) => Err(e)
+    }
+  }
+  match find_top_level_kw(arg_raw, "on") {
+    Ok(Some(on_pos)) => {
+      let src_raw = arg_raw.clamped_view(
+        start=0,
+        end=on_pos,
+      ).to_owned().trim().to_owned()
+      let on_raw = arg_raw.clamped_view(
+        start=on_pos + 2,
+        end=arg_raw.length(),
+      ).to_owned().trim().to_owned()
+      let src_sql = match parse_dsl_from_source(
+        src_raw,
+        queries,
+        visiting,
+        depth,
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(e)
+      }
+      let cond_sql = match desugar_dsl_expr(on_raw) {
+        Ok(s) => s
+        Err(e) => return Err(e)
+      }
+      Ok("\{jsql} \{src_sql} ON \{cond_sql}")
+    }
+    Ok(None) => Err("sylquel: \{lower_kw} requires an `on <condition>` clause")
+    Err(e) => Err(e)
+  }
+}
+
+///|
+fn read_until_next_clause(src : String, start : Int32) -> Result[(
+  String,
+  Int32,
+), String] {
+  let len = src.length()
+  let mut i = start
+  let mut pdepth : Int32 = 0
+  let mut bdepth : Int32 = 0
+  while i < len {
+    let cu = src.code_unit_at(i).to_int()
+    if cu == 0x27 || cu == 0x22 {
+      match skip_dsl_quoted(src, i, cu) {
+        Ok(end_pos) => i = end_pos
+        Err(e) => return Err(e)
+      }
+      continue
+    }
+    if cu == 0x28 {
+      pdepth += 1
+      i += 1
+      continue
+    }
+    if cu == 0x29 {
+      if pdepth > 0 {
+        pdepth -= 1
+      }
+      i += 1
+      continue
+    }
+    if cu == 0x7b {
+      bdepth += 1
+      i += 1
+      continue
+    }
+    if cu == 0x7d {
+      if bdepth > 0 {
+        bdepth -= 1
+      }
+      i += 1
+      continue
+    }
+    if pdepth == 0 && bdepth == 0 && is_dsl_ident_start(cu) {
+      let (w, after_w) = read_dsl_ident_at(src, i)
+      let prev_dot = i > 0 && src.code_unit_at(i - 1).to_int() == 0x2e
+      let followed_by_colon = after_w < len &&
+        src.code_unit_at(after_w).to_int() == 0x3a &&
+        !(after_w + 1 < len && src.code_unit_at(after_w + 1).to_int() == 0x3a)
+      if !prev_dot &&
+        !followed_by_colon &&
+        is_dsl_clause_kw(lower_ascii_str(w)) {
+        break
+      }
+      i = after_w
+      continue
+    }
+    i += 1
+  }
+  let mut slice_end = i
+  while slice_end > start {
+    let c = src.code_unit_at(slice_end - 1).to_int()
+    if is_dsl_ws(c) || c == 0x2c || c == 0x3b {
+      slice_end -= 1
+    } else {
+      break
+    }
+  }
+  Ok((src.clamped_view(start~, end=slice_end).to_owned(), i))
+}
+
+///|
+fn read_brace_or_clause_body(cleaned : String, i : Int32) -> Result[(
+  String,
+  Int32,
+  Bool,
+), String] {
+  if i < cleaned.length() && cleaned.code_unit_at(i).to_int() == 0x7b {
+    let close_pos = match find_matching_delim(cleaned, i, 0x7b, 0x7d) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    Ok(
+      (
+        cleaned.clamped_view(start=i + 1, end=close_pos).to_owned(),
+        close_pos + 1,
+        true,
+      ),
+    )
+  } else {
+    match read_until_next_clause(cleaned, i) {
+      Ok((body, next_i)) => Ok((body, next_i, false))
+      Err(e) => Err(e)
+    }
+  }
+}
+
+///|
+fn parse_dsl_clauses(
+  cleaned : String,
+  queries : Map[String, ConstQueryInfo],
+  visiting : Array[String],
+  depth : Int32,
+) -> Result[DslSelect, String] {
+  let spec = DslSelect::new()
+  let len = cleaned.length()
+  let mut i : Int32 = 0
+  while i < len {
+    while i < len &&
+      (is_dsl_ws(cleaned.code_unit_at(i).to_int()) ||
+        cleaned.code_unit_at(i).to_int() == 0x2c ||
+        cleaned.code_unit_at(i).to_int() == 0x3b) {
+      i += 1
+    }
+    if i >= len {
+      break
+    }
+    if !is_dsl_ident_start(cleaned.code_unit_at(i).to_int()) {
+      let ch = code_point_slice_at(cleaned, i)
+      return Err("sylquel: unexpected character '\{ch}' in select DSL")
+    }
+    let (raw_kw, after_kw) = read_dsl_ident_at(cleaned, i)
+    let kw = lower_ascii_str(raw_kw)
+    i = skip_dsl_ws(cleaned, after_kw)
+    match kw {
+      "distinct" => spec.distinct = true
+      "from" => {
+        if spec.from_sql is Some(_) {
+          return Err("sylquel: duplicate 'from' clause in select DSL")
+        }
+        let (arg_str, next_i) = match read_until_next_clause(cleaned, i) {
+          Ok(pair) => pair
+          Err(e) => return Err(e)
+        }
+        match parse_dsl_from_source(arg_str, queries, visiting, depth) {
+          Ok(f) => spec.from_sql = Some(f)
+          Err(e) => return Err(e)
+        }
+        i = next_i
+      }
+      "join"
+      | "inner_join"
+      | "left_join"
+      | "right_join"
+      | "full_join"
+      | "cross_join" => {
+        let (arg_str, next_i) = match read_until_next_clause(cleaned, i) {
+          Ok(pair) => pair
+          Err(e) => return Err(e)
+        }
+        match parse_dsl_join(kw, arg_str, queries, visiting, depth) {
+          Ok(j) => spec.joins.push(j)
+          Err(e) => return Err(e)
+        }
+        i = next_i
+      }
+      "select" => {
+        let (body, next_i, _) = match read_brace_or_clause_body(cleaned, i) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
+        let items = match split_dsl_block_items(body) {
+          Ok(xs) => xs
+          Err(e) => return Err(e)
+        }
+        for it in items {
+          match parse_dsl_select_item(it) {
+            Ok(s) => spec.select_items.push(s)
+            Err(e) => return Err(e)
+          }
+        }
+        i = next_i
+      }
+      "where" => {
+        let (body, next_i, is_brace) = match read_brace_or_clause_body(
+          cleaned,
+          i,
+        ) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
+        if is_brace {
+          let preds = match split_dsl_block_items(body) {
+            Ok(xs) => xs
+            Err(e) => return Err(e)
+          }
+          for p in preds {
+            match desugar_dsl_expr(p) {
+              Ok(s) => spec.filters.push(s)
+              Err(e) => return Err(e)
+            }
+          }
+        } else {
+          let trimmed = body.trim().to_owned()
+          if !trimmed.is_empty() {
+            match desugar_dsl_expr(trimmed) {
+              Ok(s) => spec.filters.push(s)
+              Err(e) => return Err(e)
+            }
+          }
+        }
+        i = next_i
+      }
+      "group_by" => {
+        let (body, next_i, _) = match read_brace_or_clause_body(cleaned, i) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
+        let items = match split_dsl_block_items(body) {
+          Ok(xs) => xs
+          Err(e) => return Err(e)
+        }
+        for it in items {
+          match desugar_dsl_expr(it) {
+            Ok(s) => spec.group_by_items.push(s)
+            Err(e) => return Err(e)
+          }
+        }
+        i = next_i
+      }
+      "having" => {
+        let (body, next_i, is_brace) = match read_brace_or_clause_body(
+          cleaned,
+          i,
+        ) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
+        if is_brace {
+          let preds = match split_dsl_block_items(body) {
+            Ok(xs) => xs
+            Err(e) => return Err(e)
+          }
+          for p in preds {
+            match desugar_dsl_expr(p) {
+              Ok(s) => spec.havings.push(s)
+              Err(e) => return Err(e)
+            }
+          }
+        } else {
+          let trimmed = body.trim().to_owned()
+          if !trimmed.is_empty() {
+            match desugar_dsl_expr(trimmed) {
+              Ok(s) => spec.havings.push(s)
+              Err(e) => return Err(e)
+            }
+          }
+        }
+        i = next_i
+      }
+      "order_by" => {
+        let (body, next_i, _) = match read_brace_or_clause_body(cleaned, i) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
+        let items = match split_dsl_block_items(body) {
+          Ok(xs) => xs
+          Err(e) => return Err(e)
+        }
+        for it in items {
+          match parse_dsl_sort_item(it) {
+            Ok(s) => spec.sort_items.push(s)
+            Err(e) => return Err(e)
+          }
+        }
+        i = next_i
+      }
+      "limit" => {
+        let (body, next_i) = match read_until_next_clause(cleaned, i) {
+          Ok(pair) => pair
+          Err(e) => return Err(e)
+        }
+        match desugar_dsl_expr(body) {
+          Ok(s) => spec.limit_sql = Some(s)
+          Err(e) => return Err(e)
+        }
+        i = next_i
+      }
+      "offset" => {
+        let (body, next_i) = match read_until_next_clause(cleaned, i) {
+          Ok(pair) => pair
+          Err(e) => return Err(e)
+        }
+        match desugar_dsl_expr(body) {
+          Ok(s) => spec.offset_sql = Some(s)
+          Err(e) => return Err(e)
+        }
+        i = next_i
+      }
+      _ => return Err("sylquel: unexpected clause '\{raw_kw}' in select DSL")
+    }
+  }
+  Ok(spec)
+}
+
+///|
+fn assemble_dsl_sql(spec : DslSelect) -> Result[String, String] {
+  if spec.select_items.is_empty() {
+    return Err("sylquel: select DSL requires a 'select { ... }' clause")
+  }
+  let buf = StringBuilder()
+  buf.write_string("SELECT ")
+  if spec.distinct {
+    buf.write_string("DISTINCT ")
+  }
+  buf.write_string(spec.select_items.join(", "))
+  if spec.from_sql is Some(f) {
+    buf.write_string(" FROM ")
+    buf.write_string(f)
+  }
+  for j in spec.joins {
+    buf.write_char(' ')
+    buf.write_string(j)
+  }
+  if !spec.filters.is_empty() {
+    buf.write_string(" WHERE ")
+    if spec.filters.length() == 1 {
+      buf.write_string(spec.filters[0])
+    } else {
+      buf.write_string(spec.filters.map(fn(p) { "(\{p})" }).join(" AND "))
+    }
+  }
+  if !spec.group_by_items.is_empty() {
+    buf.write_string(" GROUP BY ")
+    buf.write_string(spec.group_by_items.join(", "))
+  }
+  if !spec.havings.is_empty() {
+    buf.write_string(" HAVING ")
+    if spec.havings.length() == 1 {
+      buf.write_string(spec.havings[0])
+    } else {
+      buf.write_string(spec.havings.map(fn(p) { "(\{p})" }).join(" AND "))
+    }
+  }
+  if !spec.sort_items.is_empty() {
+    buf.write_string(" ORDER BY ")
+    buf.write_string(spec.sort_items.join(", "))
+  }
+  if spec.limit_sql is Some(l) {
+    buf.write_string(" LIMIT ")
+    buf.write_string(l)
+  }
+  if spec.offset_sql is Some(o) {
+    buf.write_string(" OFFSET ")
+    buf.write_string(o)
+  }
+  Ok(buf.to_string())
+}
+
+///|
+fn replace_subquery_sentinels(
+  sql : String,
+  expanded : Array[String],
+) -> String {
+  if expanded.is_empty() {
+    return sql
+  }
+  let mut cur = sql
+  for i, val in expanded {
+    let sentinel = "__sylquel_sub_\{i}__"
+    let buf = StringBuilder()
+    let slen = sentinel.length()
+    let clen = cur.length()
+    let mut pos : Int32 = 0
+    while pos < clen {
+      let cu = cur.code_unit_at(pos).to_int()
+      if cu == 0x27 || cu == 0x22 {
+        match skip_dsl_quoted(cur, pos, cu) {
+          Ok(end_pos) => {
+            buf.write_string(
+              cur.clamped_view(start=pos, end=end_pos).to_owned(),
+            )
+            pos = end_pos
+            continue
+          }
+          Err(_) => ()
+        }
+      }
+      if pos + slen <= clen &&
+        cur.clamped_view(start=pos, end=pos + slen).to_owned() == sentinel {
+        buf.write_string(val)
+        pos += slen
+      } else {
+        let run_start = pos
+        pos += 1
+        while pos < clen {
+          let c2 = cur.code_unit_at(pos).to_int()
+          if c2 == 0x27 || c2 == 0x22 || c2 == 0x5f {
+            break
+          }
+          pos += 1
+        }
+        buf.write_view(cur.clamped_view(start=run_start, end=pos))
+      }
+    }
+    cur = buf.to_string()
+  }
+  cur
+}
+
+///|
+fn translate_select_dsl_parts(
+  parts : Array[@elab.TextPart],
+  args : Array[String],
+  queries : Map[String, ConstQueryInfo],
+  visiting : Array[String],
+  depth : Int32,
+) -> Result[String, String] {
+  if depth > 8 {
+    return Err("sylquel: subquery expansion exceeded max depth (8)")
+  }
+  let expanded_args : Array[String] = []
+  let buf = StringBuilder()
+  for i, part in parts {
+    buf.write_string(part.text)
+    if i < args.length() {
+      let qname = args[i].trim().to_owned()
+      if visiting.contains(qname) {
+        return Err("sylquel: cyclic query interpolation referencing '\{qname}'")
+      }
+      match queries.get(qname) {
+        Some(target) => {
+          let next_vis = visiting.copy()
+          next_vis.push(qname)
+          match expand_const_item_to_sql(target, queries, next_vis, depth + 1) {
+            Ok(inner_sql) => {
+              let idx = expanded_args.length()
+              expanded_args.push(inner_sql)
+              buf.write_string("__sylquel_sub_\{idx}__")
+            }
+            Err(e) => return Err(e)
+          }
+        }
+        None =>
+          return Err(
+            "sylquel: unknown const query '\{qname}' in SQL interpolation",
+          )
+      }
+    }
+  }
+  let cleaned = match strip_dsl_comments(buf.to_string()) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let spec = match parse_dsl_clauses(cleaned, queries, visiting, depth) {
+    Ok(sp) => sp
+    Err(e) => return Err(e)
+  }
+  let assembled = match assemble_dsl_sql(spec) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  Ok(replace_subquery_sentinels(assembled, expanded_args))
+}
+
+///|
+/// Token emitted by the fault-tolerant `select! { ... }` scanner with exact
+/// UTF-16 code-unit spans `[start, end)`.
+priv enum DslTokKind {
+  Ident
+  Str
+  Number
+  NamedParam
+  ColonHole
+  Dot
+  LParen
+  RParen
+  LBrace
+  RBrace
+  Colon
+  Punct
+}
+
+///|
+priv struct DslTok {
+  kind : DslTokKind
+  text : String
+  start : Int32
+  end : Int32
+}
+
+///|
+priv struct DslClauseSpan {
+  kw : String
+  kw_start : Int32
+  kw_end : Int32
+  body_start : Int32
+  body_end : Int32
+  in_braces : Bool
+}
+
+///|
+priv struct DslParsedTolerant {
+  clauses : Array[DslClauseSpan]
+  tokens : Array[DslTok]
+  aliases : Map[String, AliasBinding]
+  params : Array[String]
+}
+
+///|
+/// Fault-tolerantly tokenizes a `select! { ... }` body while skipping line/block
+/// comments and preserving exact UTF-16 offsets (never fails on unclosed quotes
+/// or comments).
+fn lex_select_dsl_tolerant(src : String) -> Array[DslTok] {
+  let out : Array[DslTok] = []
+  let len = src.length()
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = src.code_unit_at(i).to_int()
+    if is_dsl_ws(cu) {
+      i += 1
+      continue
+    }
+    if (cu == 0x2d && i + 1 < len && src.code_unit_at(i + 1).to_int() == 0x2d) ||
+      (cu == 0x2f && i + 1 < len && src.code_unit_at(i + 1).to_int() == 0x2f) {
+      i += 2
+      while i < len && src.code_unit_at(i).to_int() != 0x0a {
+        i += 1
+      }
+      continue
+    }
+    if cu == 0x2f && i + 1 < len && src.code_unit_at(i + 1).to_int() == 0x2a {
+      i += 2
+      while i + 1 < len {
+        if src.code_unit_at(i).to_int() == 0x2a && src.code_unit_at(i + 1).to_int() == 0x2f {
+          i += 2
+          break
+        }
+        i += 1
+      }
+      if i + 1 >= len {
+        i = len
+      }
+      continue
+    }
+    let start = i
+    if cu == 0x27 || cu == 0x22 {
+      let span = #(
+        start = start,
+        end = match skip_dsl_quoted(src, i, cu) {
+          Ok(p) => p
+          Err(_) => len
+        },
+      )
+      let end_pos = span.end
+      out.push(
+        {
+          kind: Str,
+          text: src.clamped_view(start~, end=end_pos).to_owned(),
+          start,
+          end: end_pos,
+        },
+      )
+      i = end_pos
+      continue
+    }
+    if cu == 0x3a {
+      if i + 1 < len && is_dsl_ident_start(src.code_unit_at(i + 1).to_int()) {
+        let (pname, end_pos) = read_dsl_ident_at(src, i + 1)
+        out.push({ kind: NamedParam, text: pname, start, end: end_pos, })
+        i = end_pos
+        continue
+      }
+      // Distinguish `:` param hole from `alias: expr` label by checking prior token
+      let is_label = if !out.is_empty() {
+        let prev = out[out.length() - 1]
+        prev.kind is Ident &&
+        prev.end == start &&
+        !is_dsl_clause_kw(lower_ascii_str(prev.text))
+      } else {
+        false
+      }
+      i += 1
+      out.push(
+        {
+          kind: if is_label { Colon } else { ColonHole },
+          text: ":",
+          start,
+          end: i,
+        },
+      )
+      continue
+    }
+    if is_dsl_ident_start(cu) {
+      let (w, end_pos) = read_dsl_ident_at(src, i)
+      out.push({ kind: Ident, text: w, start, end: end_pos, })
+      i = end_pos
+      continue
+    }
+    if is_dsl_digit(cu) {
+      while i < len && is_dsl_digit(src.code_unit_at(i).to_int()) {
+        i += 1
+      }
+      if i + 1 < len &&
+        src.code_unit_at(i).to_int() == 0x2e &&
+        is_dsl_digit(src.code_unit_at(i + 1).to_int()) {
+        i += 1
+        while i < len && is_dsl_digit(src.code_unit_at(i).to_int()) {
+          i += 1
+        }
+      }
+      out.push(
+        {
+          kind: Number,
+          text: src.clamped_view(start~, end=i).to_owned(),
+          start,
+          end: i,
+        },
+      )
+      continue
+    }
+    i += 1
+    let kind : DslTokKind = match cu {
+      0x2e => Dot
+      0x28 => LParen
+      0x29 => RParen
+      0x7b => LBrace
+      0x7d => RBrace
+      _ => Punct
+    }
+    out.push(
+      {
+        kind,
+        text: src.clamped_view(start~, end=i).to_owned(),
+        start,
+        end: i,
+      },
+    )
+  }
+  out
+}
+
+///|
+/// Fault-tolerantly extracts clause spans, alias bindings (preserving join
+/// nullability), dialect, named parameters, and exact token spans from a
+/// `select! { ... }` body — including incomplete mid-typing queries.
+fn parse_select_dsl_tolerant(
+  src : String,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+) -> DslParsedTolerant {
+  let tokens = lex_select_dsl_tolerant(src)
+  let clauses : Array[DslClauseSpan] = []
+  let aliases : Map[String, AliasBinding] = Map([])
+  let params : Array[String] = []
+  let mut pdepth : Int32 = 0
+  let mut bdepth : Int32 = 0
+  let n = tokens.length()
+  let mut ti : Int32 = 0
+  while ti < n {
+    let tok = tokens[ti]
+    if tok.kind is NamedParam {
+      if !params.contains(tok.text) {
+        params.push(tok.text)
+      }
+      ti += 1
+      continue
+    }
+    if tok.kind is LParen {
+      pdepth += 1
+      ti += 1
+      continue
+    }
+    if tok.kind is RParen {
+      if pdepth > 0 {
+        pdepth -= 1
+      }
+      ti += 1
+      continue
+    }
+    if tok.kind is LBrace {
+      bdepth += 1
+      ti += 1
+      continue
+    }
+    if tok.kind is RBrace {
+      if bdepth > 0 {
+        bdepth -= 1
+      }
+      ti += 1
+      continue
+    }
+    if pdepth == 0 && bdepth == 0 && tok.kind is Ident {
+      let kw = lower_ascii_str(tok.text)
+      let prev_dot = ti > 0 && tokens[ti - 1].kind is Dot
+      let next_colon = ti + 1 < n && tokens[ti + 1].kind is Colon
+      if !prev_dot && !next_colon && is_dsl_clause_kw(kw) {
+        let mut next_i = ti + 1
+        let body_start = if next_i < n && tokens[next_i].kind is LBrace {
+          tokens[next_i].end
+        } else {
+          tok.end
+        }
+        let in_braces = next_i < n && tokens[next_i].kind is LBrace
+        let mut local_p : Int32 = 0
+        let mut local_b : Int32 = 0
+        if in_braces {
+          local_b = 1
+          next_i += 1
+          while next_i < n && local_b > 0 {
+            let t2 = tokens[next_i]
+            if t2.kind is NamedParam && !params.contains(t2.text) {
+              params.push(t2.text)
+            } else if t2.kind is LBrace {
+              local_b += 1
+            } else if t2.kind is RBrace {
+              local_b -= 1
+              if local_b == 0 {
+                break
+              }
+            }
+            next_i += 1
+          }
+          let body_end = if next_i < n && tokens[next_i].kind is RBrace {
+            tokens[next_i].start
+          } else {
+            src.length()
+          }
+          clauses.push(
+            {
+              kw,
+              kw_start: tok.start,
+              kw_end: tok.end,
+              body_start,
+              body_end,
+              in_braces: true,
+            },
+          )
+          ti = if next_i < n { next_i + 1 } else { n }
+          continue
+        }
+        while next_i < n {
+          let t2 = tokens[next_i]
+          if t2.kind is NamedParam && !params.contains(t2.text) {
+            params.push(t2.text)
+          }
+          if t2.kind is LParen {
+            local_p += 1
+          } else if t2.kind is RParen {
+            if local_p > 0 {
+              local_p -= 1
+            }
+          } else if t2.kind is LBrace {
+            local_b += 1
+          } else if t2.kind is RBrace {
+            if local_b > 0 {
+              local_b -= 1
+            }
+          } else if local_p == 0 && local_b == 0 && t2.kind is Ident {
+            let w2 = lower_ascii_str(t2.text)
+            let p_dot = next_i > 0 && tokens[next_i - 1].kind is Dot
+            let n_col = next_i + 1 < n && tokens[next_i + 1].kind is Colon
+            if !p_dot && !n_col && is_dsl_clause_kw(w2) {
+              break
+            }
+          }
+          next_i += 1
+        }
+        let body_end = if next_i < n {
+          tokens[next_i].start
+        } else {
+          src.length()
+        }
+        clauses.push(
+          {
+            kw,
+            kw_start: tok.start,
+            kw_end: tok.end,
+            body_start,
+            body_end,
+            in_braces: false,
+          },
+        )
+        // Extract table/subquery alias binding with join nullability
+        if kw == "from" ||
+          kw == "join" ||
+          kw == "inner_join" ||
+          kw == "left_join" ||
+          kw == "right_join" ||
+          kw == "full_join" ||
+          kw == "cross_join" {
+          let mut si = ti + 1
+          if si < next_i && tokens[si].kind is LParen {
+            si += 1
+          }
+          if si < next_i && tokens[si].kind is Ident {
+            let src_name = tokens[si].text
+            let src_lower = lower_ascii_str(src_name)
+            let schema = tables.get(src_lower)
+            let sub_meta = queries.get(src_name)
+            let mut ai = si + 1
+            if ai < next_i && tokens[ai].kind is RParen {
+              ai += 1
+            }
+            let mut alias_name = src_name
+            if ai < next_i && tokens[ai].kind is Ident {
+              let w = lower_ascii_str(tokens[ai].text)
+              if w == "as" && ai + 1 < next_i && tokens[ai + 1].kind is Ident {
+                alias_name = tokens[ai + 1].text
+              } else if w != "on" {
+                alias_name = tokens[ai].text
+              }
+            }
+            if kw == "right_join" || kw == "full_join" {
+              for k, existing in aliases {
+                aliases[k] = { ..existing, nullable: true, }
+              }
+            }
+            let nullable = kw == "left_join" || kw == "full_join"
+            let binding : AliasBinding = {
+              table_name: src_name,
+              schema,
+              subquery_meta: sub_meta,
+              nullable,
+            }
+            aliases[src_lower] = binding
+            aliases[lower_ascii_str(alias_name)] = binding
+          }
+        }
+        ti = next_i
+        continue
+      }
+    }
+    ti += 1
+  }
+  { clauses, tokens, aliases, params, }
+}

@@ -1,0 +1,604 @@
+///|
+/// Target SQL dialect for parameterized rendering.
+#derive(Eq, Debug)
+pub(all) enum Dialect {
+  Postgres
+  Sqlite
+  Mysql
+}
+
+///|
+/// Parameterized SQL output paired with ordered bind values.
+#derive(Eq, Debug)
+pub(all) struct RenderedSql {
+  sql : String
+  params : Array[SqlValue]
+}
+
+///|
+/// Formats a 1-based positional parameter placeholder for `dialect`.
+pub fn format_placeholder(dialect : Dialect, index : Int32) -> String {
+  match dialect {
+    Postgres => "$\{index}"
+    Sqlite => "?\{index}"
+    Mysql => "?"
+  }
+}
+
+///|
+/// Quotes a SQL identifier using the dialect's delimiter and escaping rules.
+pub fn quote_ident(dialect : Dialect, ident : String) -> String {
+  let buf = StringBuilder()
+  let quote_ch : Char = match dialect {
+    Mysql => '`'
+    Postgres | Sqlite => '"'
+  }
+  buf.write_char(quote_ch)
+  for ch in ident {
+    if ch == quote_ch {
+      buf.write_char(quote_ch)
+      buf.write_char(quote_ch)
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  buf.write_char(quote_ch)
+  buf.to_string()
+}
+
+///|
+fn escape_sql_string(s : String) -> String {
+  let buf = StringBuilder()
+  buf.write_char('\'')
+  for ch in s {
+    if ch == '\'' {
+      buf.write_string("''")
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  buf.write_char('\'')
+  buf.to_string()
+}
+
+///|
+fn byte_to_hex(b : Byte) -> String {
+  let v = b.to_int()
+  let digits = "0123456789ABCDEF"
+  let hi = digits.code_unit_at((v >> 4) & 0xf).to_int().unsafe_to_char()
+  let lo = digits.code_unit_at(v & 0xf).to_int().unsafe_to_char()
+  let buf = StringBuilder()
+  buf.write_char(hi)
+  buf.write_char(lo)
+  buf.to_string()
+}
+
+///|
+fn bytes_literal_affix(dialect : Dialect) -> #(
+  prefix : String,
+  suffix : String,
+) {
+  match dialect {
+    Postgres => #(prefix = "'\\x", suffix = "'")
+    Sqlite | Mysql => #(prefix = "X'", suffix = "'")
+  }
+}
+
+///|
+fn format_bytes_literal(dialect : Dialect, bytes : Bytes) -> String {
+  let affix = bytes_literal_affix(dialect)
+  let buf = StringBuilder()
+  buf.write_string(affix.prefix)
+  for i in 0..<bytes.length() {
+    buf.write_string(byte_to_hex(bytes[i]))
+  }
+  buf.write_string(affix.suffix)
+  buf.to_string()
+}
+
+///|
+priv struct RenderCtx {
+  dialect : Dialect
+  buf : StringBuilder
+  params : Array[SqlValue]
+}
+
+///|
+fn RenderCtx::new(dialect : Dialect) -> RenderCtx {
+  { dialect, buf: StringBuilder(), params: [], }
+}
+
+///|
+fn push_param(v : SqlValue) using (ctx : RenderCtx) -> Unit {
+  ctx.params.push(v)
+  let idx = ctx.params.length()
+  ctx.buf.write_string(format_placeholder(ctx.dialect, idx))
+}
+
+///|
+fn write_quoted_ident(ident : String) using (ctx : RenderCtx) -> Unit {
+  ctx.buf.write_string(quote_ident(ctx.dialect, ident))
+}
+
+///|
+fn binop_prec(op : BinaryOp) -> Int32 {
+  binary_op_info(op).prec
+}
+
+///|
+fn binop_sql(op : BinaryOp) -> String {
+  binary_op_info(op).sql
+}
+
+///|
+fn write_literal(v : SqlValue) using (ctx : RenderCtx) -> Unit {
+  match v {
+    Null => ctx.buf.write_string("NULL")
+    Bool(true) => ctx.buf.write_string("TRUE")
+    Bool(false) => ctx.buf.write_string("FALSE")
+    Int32(n) => ctx.buf.write_string(n.to_string())
+    Int64(n) => ctx.buf.write_string(n.to_string())
+    UInt64(n) => ctx.buf.write_string(n.to_string())
+    Float64(n) => ctx.buf.write_string(n.to_string())
+    Text(s) => ctx.buf.write_string(escape_sql_string(s))
+    Bytes(bs) => ctx.buf.write_string(format_bytes_literal(ctx.dialect, bs))
+  }
+}
+
+///|
+fn write_order_item(item : OrderItem) using (ctx : RenderCtx) -> Unit {
+  write_expr(item.expr, 0)
+  match item.dir {
+    Asc => ctx.buf.write_string(" ASC")
+    Desc => ctx.buf.write_string(" DESC")
+  }
+  match item.nulls {
+    Some(NullsFirst) => ctx.buf.write_string(" NULLS FIRST")
+    Some(NullsLast) => ctx.buf.write_string(" NULLS LAST")
+    None => ()
+  }
+}
+
+///|
+fn write_expr(expr : SqlExpr, parent_prec : Int32) using (
+  ctx : RenderCtx,
+) -> Unit {
+  match expr {
+    Column(table~, name~) => {
+      if table is Some(t) {
+        write_quoted_ident(t)
+        ctx.buf.write_char('.')
+      }
+      write_quoted_ident(name)
+    }
+    Param(v) => push_param(v)
+    Placeholder(idx) =>
+      ctx.buf.write_string(format_placeholder(ctx.dialect, idx))
+    NamedParam(pname) => {
+      ctx.buf.write_char(':')
+      ctx.buf.write_string(pname)
+    }
+    Literal(v) => write_literal(v)
+    Star(table~) => {
+      if table is Some(t) {
+        write_quoted_ident(t)
+        ctx.buf.write_char('.')
+      }
+      ctx.buf.write_char('*')
+    }
+    Unary(op, inner) => {
+      let need_paren = parent_prec > 6
+      if need_paren {
+        ctx.buf.write_char('(')
+      }
+      match op {
+        Neg => {
+          ctx.buf.write_char('-')
+          write_expr(inner, 6)
+        }
+        Not => {
+          ctx.buf.write_string("NOT ")
+          write_expr(inner, 2)
+        }
+      }
+      if need_paren {
+        ctx.buf.write_char(')')
+      }
+    }
+    Binary(lhs, op, rhs) => {
+      let prec = binop_prec(op)
+      let need_paren = prec < parent_prec
+      if need_paren {
+        ctx.buf.write_char('(')
+      }
+      write_expr(lhs, prec)
+      ctx.buf.write_char(' ')
+      ctx.buf.write_string(binop_sql(op))
+      ctx.buf.write_char(' ')
+      let right_prec = match op {
+        Sub | Div | Mod => prec + 1
+        _ => prec
+      }
+      write_expr(rhs, right_prec)
+      if need_paren {
+        ctx.buf.write_char(')')
+      }
+    }
+    IsNull(inner, negated~) => {
+      write_expr(inner, 3)
+      if negated {
+        ctx.buf.write_string(" IS NOT NULL")
+      } else {
+        ctx.buf.write_string(" IS NULL")
+      }
+    }
+    InList(inner, items, negated~) => {
+      write_expr(inner, 3)
+      if negated {
+        ctx.buf.write_string(" NOT IN (")
+      } else {
+        ctx.buf.write_string(" IN (")
+      }
+      for i, item in items {
+        if i > 0 {
+          ctx.buf.write_string(", ")
+        }
+        write_expr(item, 0)
+      }
+      ctx.buf.write_char(')')
+    }
+    InSubquery(inner, sub, negated~) => {
+      write_expr(inner, 3)
+      if negated {
+        ctx.buf.write_string(" NOT IN (")
+      } else {
+        ctx.buf.write_string(" IN (")
+      }
+      write_select(sub)
+      ctx.buf.write_char(')')
+    }
+    Between(inner, low, high, negated~) => {
+      write_expr(inner, 3)
+      if negated {
+        ctx.buf.write_string(" NOT BETWEEN ")
+      } else {
+        ctx.buf.write_string(" BETWEEN ")
+      }
+      write_expr(low, 4)
+      ctx.buf.write_string(" AND ")
+      write_expr(high, 4)
+    }
+    Like(lhs, rhs, negated~, case_insensitive~) =>
+      if case_insensitive && !(ctx.dialect is Postgres) {
+        ctx.buf.write_string("LOWER(")
+        write_expr(lhs, 0)
+        ctx.buf.write_char(')')
+        if negated {
+          ctx.buf.write_string(" NOT LIKE ")
+        } else {
+          ctx.buf.write_string(" LIKE ")
+        }
+        ctx.buf.write_string("LOWER(")
+        write_expr(rhs, 0)
+        ctx.buf.write_char(')')
+      } else {
+        write_expr(lhs, 3)
+        match (negated, case_insensitive) {
+          (false, false) => ctx.buf.write_string(" LIKE ")
+          (true, false) => ctx.buf.write_string(" NOT LIKE ")
+          (false, true) => ctx.buf.write_string(" ILIKE ")
+          (true, true) => ctx.buf.write_string(" NOT ILIKE ")
+        }
+        write_expr(rhs, 3)
+      }
+    Case(operand~, branches~, else_~) => {
+      ctx.buf.write_string("CASE")
+      if operand is Some(op) {
+        ctx.buf.write_char(' ')
+        write_expr(op, 0)
+      }
+      for branch in branches {
+        ctx.buf.write_string(" WHEN ")
+        write_expr(branch.0, 0)
+        ctx.buf.write_string(" THEN ")
+        write_expr(branch.1, 0)
+      }
+      if else_ is Some(e) {
+        ctx.buf.write_string(" ELSE ")
+        write_expr(e, 0)
+      }
+      ctx.buf.write_string(" END")
+    }
+    Func(name~, args~, distinct~) => {
+      ctx.buf.write_string(name)
+      ctx.buf.write_char('(')
+      if distinct {
+        ctx.buf.write_string("DISTINCT ")
+      }
+      for i, a in args {
+        if i > 0 {
+          ctx.buf.write_string(", ")
+        }
+        write_expr(a, 0)
+      }
+      ctx.buf.write_char(')')
+    }
+    Cast(inner, ty_name) => {
+      ctx.buf.write_string("CAST(")
+      write_expr(inner, 0)
+      ctx.buf.write_string(" AS ")
+      ctx.buf.write_string(ty_name)
+      ctx.buf.write_char(')')
+    }
+    Subquery(sub) => {
+      ctx.buf.write_char('(')
+      write_select(sub)
+      ctx.buf.write_char(')')
+    }
+    Exists(sub, negated~) => {
+      if negated {
+        ctx.buf.write_string("NOT ")
+      }
+      ctx.buf.write_string("EXISTS (")
+      write_select(sub)
+      ctx.buf.write_char(')')
+    }
+    Window(func~, partition_by~, order_by~) => {
+      write_expr(func, 0)
+      ctx.buf.write_string(" OVER (")
+      let mut need_space = false
+      if !partition_by.is_empty() {
+        ctx.buf.write_string("PARTITION BY ")
+        for i, p in partition_by {
+          if i > 0 {
+            ctx.buf.write_string(", ")
+          }
+          write_expr(p, 0)
+        }
+        need_space = true
+      }
+      if !order_by.is_empty() {
+        if need_space {
+          ctx.buf.write_char(' ')
+        }
+        ctx.buf.write_string("ORDER BY ")
+        for i, o in order_by {
+          if i > 0 {
+            ctx.buf.write_string(", ")
+          }
+          write_order_item(o)
+        }
+      }
+      ctx.buf.write_char(')')
+    }
+    Raw(s) => ctx.buf.write_string(s)
+  }
+}
+
+///|
+fn write_select_items(items : Array[SelectItem]) using (
+  ctx : RenderCtx,
+) -> Unit {
+  for i, item in items {
+    if i > 0 {
+      ctx.buf.write_string(", ")
+    }
+    write_expr(item.expr, 0)
+    if item.alias_ is Some(al) {
+      ctx.buf.write_string(" AS ")
+      write_quoted_ident(al)
+    }
+  }
+}
+
+///|
+fn write_table_ref(tref : TableRef) using (ctx : RenderCtx) -> Unit {
+  match tref {
+    Table(schema~, name~, alias_~) => {
+      if schema is Some(s) {
+        write_quoted_ident(s)
+        ctx.buf.write_char('.')
+      }
+      write_quoted_ident(name)
+      if alias_ is Some(a) {
+        ctx.buf.write_string(" AS ")
+        write_quoted_ident(a)
+      }
+    }
+    Subquery(sub, alias_~) => {
+      ctx.buf.write_char('(')
+      write_select(sub)
+      ctx.buf.write_string(") AS ")
+      write_quoted_ident(alias_)
+    }
+    Joined(left~, kind~, right~, on~) => {
+      write_table_ref(left)
+      let kw = join_kind_info(kind).sql
+      ctx.buf.write_string(kw)
+      write_table_ref(right)
+      if on is Some(cond) {
+        ctx.buf.write_string(" ON ")
+        write_expr(cond, 0)
+      }
+    }
+  }
+}
+
+///|
+fn write_select(stmt : SelectStmt) using (ctx : RenderCtx) -> Unit {
+  if !stmt.ctes.is_empty() {
+    let any_rec = stmt.ctes.iter().any(c => c.recursive)
+    if any_rec {
+      ctx.buf.write_string("WITH RECURSIVE ")
+    } else {
+      ctx.buf.write_string("WITH ")
+    }
+    for i, cte in stmt.ctes {
+      if i > 0 {
+        ctx.buf.write_string(", ")
+      }
+      write_quoted_ident(cte.name)
+      if !cte.columns.is_empty() {
+        ctx.buf.write_char('(')
+        for j, col in cte.columns {
+          if j > 0 {
+            ctx.buf.write_string(", ")
+          }
+          write_quoted_ident(col)
+        }
+        ctx.buf.write_char(')')
+      }
+      ctx.buf.write_string(" AS (")
+      write_select(cte.query)
+      ctx.buf.write_char(')')
+    }
+    ctx.buf.write_char(' ')
+  }
+  ctx.buf.write_string("SELECT ")
+  if stmt.distinct {
+    ctx.buf.write_string("DISTINCT ")
+  }
+  write_select_items(stmt.items)
+  if stmt.from is Some(tref) {
+    ctx.buf.write_string(" FROM ")
+    write_table_ref(tref)
+  }
+  if stmt.where_ is Some(w) {
+    ctx.buf.write_string(" WHERE ")
+    write_expr(w, 0)
+  }
+  if !stmt.group_by.is_empty() {
+    ctx.buf.write_string(" GROUP BY ")
+    for i, g in stmt.group_by {
+      if i > 0 {
+        ctx.buf.write_string(", ")
+      }
+      write_expr(g, 0)
+    }
+  }
+  if stmt.having is Some(h) {
+    ctx.buf.write_string(" HAVING ")
+    write_expr(h, 0)
+  }
+  for pair in stmt.set_ops {
+    ctx.buf.write_string(set_op_info(pair.0).sql)
+    write_select(pair.1)
+  }
+  if !stmt.order_by.is_empty() {
+    ctx.buf.write_string(" ORDER BY ")
+    for i, o in stmt.order_by {
+      if i > 0 {
+        ctx.buf.write_string(", ")
+      }
+      write_order_item(o)
+    }
+  }
+  if stmt.limit is Some(l) {
+    ctx.buf.write_string(" LIMIT ")
+    write_expr(l, 0)
+  }
+  if stmt.offset is Some(o) {
+    ctx.buf.write_string(" OFFSET ")
+    write_expr(o, 0)
+  }
+}
+
+///|
+fn write_insert(stmt : InsertStmt) using (ctx : RenderCtx) -> Unit {
+  ctx.buf.write_string("INSERT INTO ")
+  write_table_ref(stmt.table)
+  if !stmt.columns.is_empty() {
+    ctx.buf.write_string(" (")
+    for i, c in stmt.columns {
+      if i > 0 {
+        ctx.buf.write_string(", ")
+      }
+      write_quoted_ident(c)
+    }
+    ctx.buf.write_char(')')
+  }
+  ctx.buf.write_string(" VALUES ")
+  for r, row in stmt.values {
+    if r > 0 {
+      ctx.buf.write_string(", ")
+    }
+    ctx.buf.write_char('(')
+    for i, v in row {
+      if i > 0 {
+        ctx.buf.write_string(", ")
+      }
+      write_expr(v, 0)
+    }
+    ctx.buf.write_char(')')
+  }
+  if !stmt.returning.is_empty() {
+    ctx.buf.write_string(" RETURNING ")
+    write_select_items(stmt.returning)
+  }
+}
+
+///|
+fn write_update(stmt : UpdateStmt) using (ctx : RenderCtx) -> Unit {
+  ctx.buf.write_string("UPDATE ")
+  write_table_ref(stmt.table)
+  ctx.buf.write_string(" SET ")
+  for i, assign in stmt.assignments {
+    if i > 0 {
+      ctx.buf.write_string(", ")
+    }
+    write_quoted_ident(assign.0)
+    ctx.buf.write_string(" = ")
+    write_expr(assign.1, 0)
+  }
+  if stmt.where_ is Some(w) {
+    ctx.buf.write_string(" WHERE ")
+    write_expr(w, 0)
+  }
+  if !stmt.returning.is_empty() {
+    ctx.buf.write_string(" RETURNING ")
+    write_select_items(stmt.returning)
+  }
+}
+
+///|
+fn write_delete(stmt : DeleteStmt) using (ctx : RenderCtx) -> Unit {
+  ctx.buf.write_string("DELETE FROM ")
+  write_table_ref(stmt.table)
+  if stmt.where_ is Some(w) {
+    ctx.buf.write_string(" WHERE ")
+    write_expr(w, 0)
+  }
+  if !stmt.returning.is_empty() {
+    ctx.buf.write_string(" RETURNING ")
+    write_select_items(stmt.returning)
+  }
+}
+
+///|
+/// Renders a standalone `SqlExpr` for `dialect`.
+pub fn render_expr(expr : SqlExpr, dialect : Dialect) -> RenderedSql {
+  given ctx : RenderCtx = RenderCtx::new(dialect)
+  write_expr(expr, 0)
+  { sql: ctx.buf.to_string(), params: ctx.params, }
+}
+
+///|
+/// Renders a `SelectStmt` for `dialect`.
+pub fn render_select(stmt : SelectStmt, dialect : Dialect) -> RenderedSql {
+  given ctx : RenderCtx = RenderCtx::new(dialect)
+  write_select(stmt)
+  { sql: ctx.buf.to_string(), params: ctx.params, }
+}
+
+///|
+/// Renders any top-level `Statement` for `dialect`.
+pub fn render_statement(stmt : Statement, dialect : Dialect) -> RenderedSql {
+  given ctx : RenderCtx = RenderCtx::new(dialect)
+  match stmt {
+    Select(s) => write_select(s)
+    Insert(i) => write_insert(i)
+    Update(u) => write_update(u)
+    Delete(d) => write_delete(d)
+  }
+  { sql: ctx.buf.to_string(), params: ctx.params, }
+}

@@ -1,0 +1,2 @@
+// Graft-only consumer example: exports pub functions returning anonymous NamedTuples (`#(...)`) and taking `using (db : @sylquel.Session)`.
+mbt_compat = "off"

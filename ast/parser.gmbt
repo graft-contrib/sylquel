@@ -1,0 +1,838 @@
+///|
+priv struct SqlParser {
+  toks : Array[SqlTok]
+  mut pos : Int32
+}
+
+///|
+fn SqlParser::new(toks : Array[SqlTok]) -> SqlParser {
+  { toks, pos: 0, }
+}
+
+///|
+fn peek() using (p : SqlParser) -> SqlTok {
+  if p.pos < p.toks.length() {
+    p.toks[p.pos]
+  } else {
+    p.toks[p.toks.length() - 1]
+  }
+}
+
+///|
+fn advance() using (p : SqlParser) -> SqlTok {
+  let tok = peek()
+  if p.pos < p.toks.length() - 1 {
+    p.pos += 1
+  }
+  tok
+}
+
+///|
+fn is_kw(kw : String) using (p : SqlParser) -> Bool {
+  match peek().kind {
+    Ident(w) => upper_ascii(w) == kw
+    _ => false
+  }
+}
+
+///|
+fn eat_kw(kw : String) using (p : SqlParser) -> Bool {
+  if is_kw(kw) {
+    ignore(advance())
+    true
+  } else {
+    false
+  }
+}
+
+///|
+fn expect_kw(kw : String) using (p : SqlParser) -> Unit raise SqlParseError {
+  if !eat_kw(kw) {
+    raise SqlParseError(pos=peek().start, message="expected keyword '\{kw}'")
+  }
+}
+
+///|
+fn expect_ident() using (p : SqlParser) -> String raise SqlParseError {
+  match peek().kind {
+    Ident(w) | QuotedIdent(w) => {
+      ignore(advance())
+      w
+    }
+    _ => raise SqlParseError(pos=peek().start, message="expected identifier")
+  }
+}
+
+///|
+fn expect_lparen() using (p : SqlParser) -> Unit raise SqlParseError {
+  match peek().kind {
+    LParen => ignore(advance())
+    _ => raise SqlParseError(pos=peek().start, message="expected '('")
+  }
+}
+
+///|
+fn expect_rparen() using (p : SqlParser) -> Unit raise SqlParseError {
+  match peek().kind {
+    RParen => ignore(advance())
+    _ => raise SqlParseError(pos=peek().start, message="expected ')'")
+  }
+}
+
+///|
+fn eat_comma() using (p : SqlParser) -> Bool {
+  match peek().kind {
+    Comma => {
+      ignore(advance())
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn[T] parse_comma_list(item : () -> T raise SqlParseError) using (
+  p : SqlParser,
+) -> Array[T] raise SqlParseError {
+  let out : Array[T] = []
+  out.push(item())
+  while eat_comma() {
+    out.push(item())
+  }
+  out
+}
+
+///|
+fn is_clause_kw(word : String) -> Bool {
+  match upper_ascii(word) {
+    "FROM"
+    | "WHERE"
+    | "GROUP"
+    | "HAVING"
+    | "ORDER"
+    | "LIMIT"
+    | "OFFSET"
+    | "UNION"
+    | "INTERSECT"
+    | "EXCEPT"
+    | "INNER"
+    | "LEFT"
+    | "RIGHT"
+    | "FULL"
+    | "CROSS"
+    | "JOIN"
+    | "ON"
+    | "SET"
+    | "VALUES"
+    | "RETURNING"
+    | "INTO"
+    | "WHEN"
+    | "THEN"
+    | "ELSE"
+    | "END" => true
+    _ => false
+  }
+}
+
+///|
+fn parse_opt_alias() using (p : SqlParser) -> String? raise SqlParseError {
+  if eat_kw("AS") {
+    return Some(expect_ident())
+  }
+  match peek().kind {
+    QuotedIdent(w) => {
+      ignore(advance())
+      Some(w)
+    }
+    Ident(w) if !is_clause_kw(w) => {
+      ignore(advance())
+      Some(w)
+    }
+    _ => None
+  }
+}
+
+///|
+fn parse_opt_where() using (p : SqlParser) -> SqlExpr? raise SqlParseError {
+  if eat_kw("WHERE") {
+    Some(parse_expr_ast())
+  } else {
+    None
+  }
+}
+
+///|
+fn parse_opt_returning() using (
+  p : SqlParser,
+) -> Array[SelectItem] raise SqlParseError {
+  if eat_kw("RETURNING") {
+    parse_select_items()
+  } else {
+    []
+  }
+}
+
+///|
+fn parse_expr_ast() using (p : SqlParser) -> SqlExpr raise SqlParseError {
+  parse_or()
+}
+
+///|
+fn parse_or() using (p : SqlParser) -> SqlExpr raise SqlParseError {
+  let mut lhs = parse_and()
+  while eat_kw("OR") {
+    let rhs = parse_and()
+    lhs = Binary(lhs, Or, rhs)
+  }
+  lhs
+}
+
+///|
+fn parse_and() using (p : SqlParser) -> SqlExpr raise SqlParseError {
+  let mut lhs = parse_not()
+  while eat_kw("AND") {
+    let rhs = parse_not()
+    lhs = Binary(lhs, And, rhs)
+  }
+  lhs
+}
+
+///|
+fn parse_not() using (p : SqlParser) -> SqlExpr raise SqlParseError {
+  if eat_kw("NOT") {
+    if eat_kw("EXISTS") {
+      expect_lparen()
+      let sub = parse_select_ast()
+      expect_rparen()
+      return Exists(sub, negated=true)
+    }
+    return Unary(Not, parse_not())
+  }
+  parse_cmp()
+}
+
+///|
+fn parse_cmp() using (p : SqlParser) -> SqlExpr raise SqlParseError {
+  let lhs = parse_add()
+  if eat_kw("IS") {
+    let negated = eat_kw("NOT")
+    expect_kw("NULL")
+    return IsNull(lhs, negated~)
+  }
+  if is_kw("NOT") {
+    let saved = p.pos
+    ignore(advance())
+    if eat_kw("IN") {
+      return parse_in_rhs(lhs, negated=true)
+    }
+    if eat_kw("BETWEEN") {
+      return parse_between_rhs(lhs, negated=true)
+    }
+    if eat_kw("LIKE") {
+      return Like(lhs, parse_add(), negated=true, case_insensitive=false)
+    }
+    if eat_kw("ILIKE") {
+      return Like(lhs, parse_add(), negated=true, case_insensitive=true)
+    }
+    p.pos = saved
+  }
+  if eat_kw("IN") {
+    return parse_in_rhs(lhs, negated=false)
+  }
+  if eat_kw("BETWEEN") {
+    return parse_between_rhs(lhs, negated=false)
+  }
+  if eat_kw("LIKE") {
+    return Like(lhs, parse_add(), negated=false, case_insensitive=false)
+  }
+  if eat_kw("ILIKE") {
+    return Like(lhs, parse_add(), negated=false, case_insensitive=true)
+  }
+  let op : BinaryOp? = match peek().kind {
+    Eq => Some(Eq)
+    Ne => Some(Ne)
+    Lt => Some(Lt)
+    Le => Some(Le)
+    Gt => Some(Gt)
+    Ge => Some(Ge)
+    _ => None
+  }
+  match op {
+    Some(bop) => {
+      ignore(advance())
+      Binary(lhs, bop, parse_add())
+    }
+    None => lhs
+  }
+}
+
+///|
+fn parse_in_rhs(lhs : SqlExpr, negated~ : Bool) using (
+  p : SqlParser,
+) -> SqlExpr raise SqlParseError {
+  expect_lparen()
+  if is_kw("SELECT") || is_kw("WITH") {
+    let sub = parse_select_ast()
+    expect_rparen()
+    return InSubquery(lhs, sub, negated~)
+  }
+  let items = if !(peek().kind is RParen) {
+    parse_comma_list(() => parse_expr_ast())
+  } else {
+    []
+  }
+  expect_rparen()
+  InList(lhs, items, negated~)
+}
+
+///|
+fn parse_between_rhs(lhs : SqlExpr, negated~ : Bool) using (
+  p : SqlParser,
+) -> SqlExpr raise SqlParseError {
+  let low = parse_add()
+  expect_kw("AND")
+  let high = parse_add()
+  Between(lhs, low, high, negated~)
+}
+
+///|
+fn parse_add() using (p : SqlParser) -> SqlExpr raise SqlParseError {
+  let mut lhs = parse_mul()
+  while true {
+    let op : BinaryOp? = match peek().kind {
+      Plus => Some(Add)
+      Minus => Some(Sub)
+      Concat => Some(Concat)
+      _ => None
+    }
+    guard op is Some(bop) else { break }
+    ignore(advance())
+    lhs = Binary(lhs, bop, parse_mul())
+  }
+  lhs
+}
+
+///|
+fn parse_mul() using (p : SqlParser) -> SqlExpr raise SqlParseError {
+  let mut lhs = parse_unary()
+  while true {
+    let op : BinaryOp? = match peek().kind {
+      Star => Some(Mul)
+      Slash => Some(Div)
+      Percent => Some(Mod)
+      _ => None
+    }
+    guard op is Some(bop) else { break }
+    ignore(advance())
+    lhs = Binary(lhs, bop, parse_unary())
+  }
+  lhs
+}
+
+///|
+fn parse_unary() using (p : SqlParser) -> SqlExpr raise SqlParseError {
+  match peek().kind {
+    Minus => {
+      ignore(advance())
+      Unary(Neg, parse_unary())
+    }
+    Plus => {
+      ignore(advance())
+      parse_unary()
+    }
+    _ => parse_primary()
+  }
+}
+
+///|
+fn parse_order_list() using (
+  p : SqlParser,
+) -> Array[OrderItem] raise SqlParseError {
+  parse_comma_list(
+    fn() raise SqlParseError {
+      if peek().kind is Ident(w) && is_clause_kw(w) {
+        raise SqlParseError(
+          pos=peek().start,
+          message="expected projection expression before '\{w}'",
+        )
+      }
+      let expr = parse_expr_ast()
+      let dir : OrderDir = if eat_kw("DESC") {
+        Desc
+      } else {
+        ignore(eat_kw("ASC"))
+        Asc
+      }
+      let nulls : NullsOrder? = if eat_kw("NULLS") {
+        if eat_kw("FIRST") {
+          Some(NullsFirst)
+        } else if eat_kw("LAST") {
+          Some(NullsLast)
+        } else {
+          raise SqlParseError(
+            pos=peek().start,
+            message="expected FIRST or LAST after NULLS",
+          )
+        }
+      } else {
+        None
+      }
+      { expr, dir, nulls, }
+    },
+  )
+}
+
+///|
+fn parse_primary() using (p : SqlParser) -> SqlExpr raise SqlParseError {
+  let tok = peek()
+  match tok.kind {
+    IntLit(n) => {
+      ignore(advance())
+      Literal(Int64(n))
+    }
+    FloatLit(f) => {
+      ignore(advance())
+      Literal(Float64(f))
+    }
+    Str(s) => {
+      ignore(advance())
+      Literal(Text(s))
+    }
+    Placeholder(idx) => {
+      ignore(advance())
+      Placeholder(idx)
+    }
+    NamedParam(pname) => {
+      ignore(advance())
+      NamedParam(pname)
+    }
+    Star => {
+      ignore(advance())
+      Star(table=None)
+    }
+    LParen => {
+      ignore(advance())
+      if is_kw("SELECT") || is_kw("WITH") {
+        let sub = parse_select_ast()
+        expect_rparen()
+        Subquery(sub)
+      } else {
+        let inner = parse_expr_ast()
+        expect_rparen()
+        inner
+      }
+    }
+    QuotedIdent(word) => {
+      if peek().kind is Dot {
+        ignore(advance())
+        if peek().kind is Star {
+          ignore(advance())
+          return Star(table=Some(word))
+        }
+        let name = expect_ident()
+        return Column(table=Some(word), name~)
+      }
+      Column(table=None, name=word)
+    }
+    Ident(word) => {
+      match upper_ascii(word) {
+        "TRUE" => {
+          ignore(advance())
+          return Literal(Bool(true))
+        }
+        "FALSE" => {
+          ignore(advance())
+          return Literal(Bool(false))
+        }
+        "NULL" => {
+          ignore(advance())
+          return Literal(Null)
+        }
+        "EXISTS" => {
+          ignore(advance())
+          expect_lparen()
+          let sub = parse_select_ast()
+          expect_rparen()
+          return Exists(sub, negated=false)
+        }
+        "CAST" => {
+          ignore(advance())
+          expect_lparen()
+          let inner = parse_expr_ast()
+          expect_kw("AS")
+          let ty_name = expect_ident()
+          expect_rparen()
+          return Cast(inner, ty_name)
+        }
+        "CASE" => {
+          ignore(advance())
+          let operand : SqlExpr? = if is_kw("WHEN") {
+            None
+          } else {
+            Some(parse_expr_ast())
+          }
+          let branches : Array[(SqlExpr, SqlExpr)] = []
+          while eat_kw("WHEN") {
+            let cond = parse_expr_ast()
+            expect_kw("THEN")
+            let val = parse_expr_ast()
+            branches.push((cond, val))
+          }
+          let else_ : SqlExpr? = if eat_kw("ELSE") {
+            Some(parse_expr_ast())
+          } else {
+            None
+          }
+          expect_kw("END")
+          return Case(operand~, branches~, else_~)
+        }
+        _ => ()
+      }
+      ignore(advance())
+      if peek().kind is LParen {
+        ignore(advance())
+        let distinct = eat_kw("DISTINCT")
+        let args = if !(peek().kind is RParen) {
+          parse_comma_list(() => parse_expr_ast())
+        } else {
+          []
+        }
+        expect_rparen()
+        let call : SqlExpr = Func(name=word, args~, distinct~)
+        if eat_kw("OVER") {
+          expect_lparen()
+          let partition_by = if eat_kw("PARTITION") {
+            expect_kw("BY")
+            parse_comma_list(() => parse_expr_ast())
+          } else {
+            []
+          }
+          let order_by = if eat_kw("ORDER") {
+            expect_kw("BY")
+            parse_order_list()
+          } else {
+            []
+          }
+          expect_rparen()
+          return Window(func=call, partition_by~, order_by~)
+        }
+        return call
+      }
+      if peek().kind is Dot {
+        ignore(advance())
+        if peek().kind is Star {
+          ignore(advance())
+          return Star(table=Some(word))
+        }
+        let name = expect_ident()
+        return Column(table=Some(word), name~)
+      }
+      Column(table=None, name=word)
+    }
+    _ =>
+      raise SqlParseError(
+        pos=tok.start,
+        message="unexpected token in expression",
+      )
+  }
+}
+
+///|
+fn parse_select_items() using (
+  p : SqlParser,
+) -> Array[SelectItem] raise SqlParseError {
+  parse_comma_list(
+    fn() raise SqlParseError {
+      if peek().kind is Ident(w) && is_clause_kw(w) {
+        raise SqlParseError(
+          pos=peek().start,
+          message="expected projection expression before '\{w}'",
+        )
+      }
+      let expr = parse_expr_ast()
+      let alias_ = match expr {
+        Star(..) => None
+        _ => parse_opt_alias()
+      }
+      { expr, alias_, }
+    },
+  )
+}
+
+///|
+fn parse_table_atom() using (p : SqlParser) -> TableRef raise SqlParseError {
+  if peek().kind is LParen {
+    ignore(advance())
+    let sub = parse_select_ast()
+    expect_rparen()
+    let alias_ = match parse_opt_alias() {
+      Some(a) => a
+      None =>
+        raise SqlParseError(
+          pos=peek().start,
+          message="subquery in FROM requires an alias",
+        )
+    }
+    return Subquery(sub, alias_~)
+  }
+  let first = expect_ident()
+  let ident : #(schema : String?, name : String) = if peek().kind is Dot {
+    ignore(advance())
+    #(schema = Some(first), name = expect_ident())
+  } else {
+    #(schema = None, name = first)
+  }
+  let alias_ = parse_opt_alias()
+  Table(schema=ident.schema, name=ident.name, alias_~)
+}
+
+///|
+fn parse_table_ref() using (p : SqlParser) -> TableRef raise SqlParseError {
+  let mut left = parse_table_atom()
+  while true {
+    let kind : JoinKind? = if eat_kw("INNER") {
+      expect_kw("JOIN")
+      Some(Inner)
+    } else if eat_kw("LEFT") {
+      ignore(eat_kw("OUTER"))
+      expect_kw("JOIN")
+      Some(Left)
+    } else if eat_kw("RIGHT") {
+      ignore(eat_kw("OUTER"))
+      expect_kw("JOIN")
+      Some(Right)
+    } else if eat_kw("FULL") {
+      ignore(eat_kw("OUTER"))
+      expect_kw("JOIN")
+      Some(Full)
+    } else if eat_kw("CROSS") {
+      expect_kw("JOIN")
+      Some(Cross)
+    } else if eat_kw("JOIN") { Some(Inner) } else { None }
+    guard kind is Some(jk) else { break }
+    let right = parse_table_atom()
+    let on : SqlExpr? = if jk is Cross {
+      None
+    } else if eat_kw("ON") { Some(parse_expr_ast()) } else { None }
+    left = Joined(left~, kind=jk, right~, on~)
+  }
+  left
+}
+
+///|
+fn parse_select_core() using (p : SqlParser) -> SelectStmt raise SqlParseError {
+  expect_kw("SELECT")
+  let distinct = eat_kw("DISTINCT")
+  let items = parse_select_items()
+  let from : TableRef? = if eat_kw("FROM") {
+    Some(parse_table_ref())
+  } else {
+    None
+  }
+  let where_ = parse_opt_where()
+  let group_by = if eat_kw("GROUP") {
+    expect_kw("BY")
+    parse_comma_list(() => parse_expr_ast())
+  } else {
+    []
+  }
+  let having : SqlExpr? = if eat_kw("HAVING") {
+    Some(parse_expr_ast())
+  } else {
+    None
+  }
+  SelectStmt::new(items, distinct~, from?, where_?, group_by~, having?)
+}
+
+///|
+fn parse_select_ast() using (p : SqlParser) -> SelectStmt raise SqlParseError {
+  let ctes : Array[Cte] = []
+  if eat_kw("WITH") {
+    let recursive = eat_kw("RECURSIVE")
+    while true {
+      let name = expect_ident()
+      let columns = if peek().kind is LParen {
+        ignore(advance())
+        let cols = parse_comma_list(() => expect_ident())
+        expect_rparen()
+        cols
+      } else {
+        []
+      }
+      expect_kw("AS")
+      expect_lparen()
+      let query = parse_select_ast()
+      expect_rparen()
+      ctes.push({ name, columns, query, recursive, })
+      if !eat_comma() {
+        break
+      }
+    }
+  }
+  let base = parse_select_core()
+  let set_ops : Array[(SetOp, SelectStmt)] = []
+  while true {
+    let op : SetOp? = if eat_kw("UNION") {
+      if eat_kw("ALL") {
+        Some(UnionAll)
+      } else {
+        Some(Union)
+      }
+    } else if eat_kw("INTERSECT") {
+      Some(Intersect)
+    } else if eat_kw("EXCEPT") { Some(Except) } else { None }
+    guard op is Some(sop) else { break }
+    set_ops.push((sop, parse_select_core()))
+  }
+  let order_by = if eat_kw("ORDER") {
+    expect_kw("BY")
+    parse_order_list()
+  } else {
+    []
+  }
+  let limit : SqlExpr? = if eat_kw("LIMIT") {
+    Some(parse_expr_ast())
+  } else {
+    None
+  }
+  let offset : SqlExpr? = if eat_kw("OFFSET") {
+    Some(parse_expr_ast())
+  } else {
+    None
+  }
+  {
+    ctes,
+    distinct: base.distinct,
+    items: base.items,
+    from: base.from,
+    where_: base.where_,
+    group_by: base.group_by,
+    having: base.having,
+    order_by,
+    limit,
+    offset,
+    set_ops,
+  }
+}
+
+///|
+fn parse_insert() using (p : SqlParser) -> InsertStmt raise SqlParseError {
+  expect_kw("INSERT")
+  expect_kw("INTO")
+  let table = parse_table_atom()
+  let columns = if peek().kind is LParen {
+    ignore(advance())
+    let cols = parse_comma_list(() => expect_ident())
+    expect_rparen()
+    cols
+  } else {
+    []
+  }
+  expect_kw("VALUES")
+  let values = parse_comma_list(
+    fn() raise SqlParseError {
+      expect_lparen()
+      let row = if !(peek().kind is RParen) {
+        parse_comma_list(() => parse_expr_ast())
+      } else {
+        []
+      }
+      expect_rparen()
+      row
+    },
+  )
+  let returning = parse_opt_returning()
+  { table, columns, values, returning, }
+}
+
+///|
+fn parse_update() using (p : SqlParser) -> UpdateStmt raise SqlParseError {
+  expect_kw("UPDATE")
+  let table = parse_table_atom()
+  expect_kw("SET")
+  let assignments = parse_comma_list(
+    fn() raise SqlParseError {
+      let col = expect_ident()
+      match peek().kind {
+        Eq => ignore(advance())
+        _ =>
+          raise SqlParseError(
+            pos=peek().start,
+            message="expected '=' in UPDATE SET clause",
+          )
+      }
+      (col, parse_expr_ast())
+    },
+  )
+  let where_ = parse_opt_where()
+  let returning = parse_opt_returning()
+  { table, assignments, where_, returning, }
+}
+
+///|
+fn parse_delete() using (p : SqlParser) -> DeleteStmt raise SqlParseError {
+  expect_kw("DELETE")
+  expect_kw("FROM")
+  let table = parse_table_atom()
+  let where_ = parse_opt_where()
+  let returning = parse_opt_returning()
+  { table, where_, returning, }
+}
+
+///|
+fn[T] finish_parse(value : T, trailing_msg : String) using (
+  p : SqlParser,
+) -> T raise SqlParseError {
+  if peek().kind is Semi {
+    ignore(advance())
+  }
+  if !(peek().kind is Eof) {
+    raise SqlParseError(pos=peek().start, message=trailing_msg)
+  }
+  value
+}
+
+///|
+/// Parses a standalone SQL expression.
+pub fn parse_expr(src : String) -> SqlExpr raise SqlParseError {
+  given p : SqlParser = SqlParser::new(lex_sql(src))
+  let expr = parse_expr_ast()
+  if !(peek().kind is Eof) {
+    raise SqlParseError(
+      pos=peek().start,
+      message="unexpected trailing token in expression",
+    )
+  }
+  expr
+}
+
+///|
+/// Parses a `SELECT` (or `WITH ... SELECT`) statement.
+pub fn parse_select(src : String) -> SelectStmt raise SqlParseError {
+  given p : SqlParser = SqlParser::new(lex_sql(src))
+  finish_parse(
+    parse_select_ast(),
+    "unexpected trailing token after SELECT statement",
+  )
+}
+
+///|
+/// Parses a `SELECT`, `INSERT`, `UPDATE`, or `DELETE` SQL statement.
+pub fn parse_statement(src : String) -> Statement raise SqlParseError {
+  given p : SqlParser = SqlParser::new(lex_sql(src))
+  let stmt : Statement = if is_kw("SELECT") || is_kw("WITH") {
+    .Select(parse_select_ast())
+  } else if is_kw("INSERT") {
+    .Insert(parse_insert())
+  } else if is_kw("UPDATE") {
+    .Update(parse_update())
+  } else if is_kw("DELETE") {
+    .Delete(parse_delete())
+  } else {
+    raise SqlParseError(
+      pos=peek().start,
+      message="expected SELECT, WITH, INSERT, UPDATE, or DELETE",
+    )
+  }
+  finish_parse(stmt, "unexpected trailing token after statement")
+}

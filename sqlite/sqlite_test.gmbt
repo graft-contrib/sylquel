@@ -1,0 +1,285 @@
+///|
+struct UserTotal {
+  name : String
+  total : Int64?
+}
+
+///|
+test "sqlite driver: DDL, CRUD, transactions/rollback, and zero-alloc SqliteCursor" {
+  let db = @sqlite.SqliteDb::open_memory()
+  defer db.close()
+  db.exec_raw(
+    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL NOT NULL)",
+  )
+  db.exec_raw(
+    "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL)",
+  )
+  let sess = @exec.Session::new(db)
+  let seed : Array[#(sql : String, params : Array[@ast.SqlValue])] = [
+    #(
+      sql = "INSERT INTO users (id, name, score) VALUES (?1, ?2, ?3)",
+      params = [Int64(1L), Text("alice"), Float64(9.5)],
+    ),
+    #(
+      sql = "INSERT INTO users (id, name, score) VALUES (?1, ?2, ?3)",
+      params = [Int64(2L), Text("bob"), Float64(7.0)],
+    ),
+    #(
+      sql = "INSERT INTO orders (id, user_id, amount) VALUES (?1, ?2, ?3)",
+      params = [Int64(10L), Int64(1L), Int64(120L)],
+    ),
+    #(
+      sql = "INSERT INTO orders (id, user_id, amount) VALUES (?1, ?2, ?3)",
+      params = [Int64(11L), Int64(1L), Int64(80L)],
+    ),
+  ]
+  sess.with_tx(
+    fn() raise {
+      for stmt in seed {
+        ignore(sess.exec_sql(stmt.sql, params=stmt.params))
+      }
+    },
+  )
+  let rolled_back = try {
+    sess.with_tx(
+      () => {
+        ignore(
+          sess.exec_sql(
+            "INSERT INTO users (id, name, score) VALUES (?1, ?2, ?3)",
+            params=[Int64(3L), Text("temp"), Float64(1.0)],
+          ),
+        )
+        raise @exec.NotFound
+      },
+    )
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(rolled_back)
+  let rows : Array[UserTotal] = db.query_cursor_sql(
+    "SELECT u.name, SUM(o.amount) AS total FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.name ORDER BY u.name ASC",
+    [],
+    cur => {
+      let total : Int64? = if cur.is_null(1) {
+        None
+      } else {
+        Some(cur.get_int64(1))
+      }
+      { name: cur.get_string(0), total, }
+    },
+  )
+  assert_eq(rows.length(), 2)
+  assert_eq(rows[0].name, "alice")
+  assert_eq(rows[0].total, Some(200L))
+  assert_eq(rows[1].name, "bob")
+  assert_eq(rows[1].total, None)
+
+  // Verify Executor::for_each_cursor zero-allocation path via @exec.fetch_all
+  let q : @exec.Query[(String, Int64?)] = @exec.Query::from_cursor(
+    "SELECT u.name, SUM(o.amount) AS total FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.name ORDER BY u.name ASC",
+    [],
+    cur => (
+      @exec.FromCursor::from_cursor(cur, 0),
+      @exec.FromCursor::from_cursor(cur, 1),
+    ),
+  )
+  let via_exec = @exec.fetch_all(db, q)
+  assert_eq(via_exec.length(), 2)
+  assert_eq(via_exec[0].0, "alice")
+  assert_eq(via_exec[0].1, Some(200L))
+  assert_eq(via_exec[1].0, "bob")
+  assert_eq(via_exec[1].1, None)
+
+  // Verify quoted savepoint roundtrip against real SQLite
+  sess.begin()
+  sess.savepoint("sp_quote\"test")
+  ignore(
+    sess.exec_sql(
+      "INSERT INTO users (id, name, score) VALUES (?1, ?2, ?3)",
+      params=[Int64(99L), Text("rolled"), Float64(0.0)],
+    ),
+  )
+  sess.rollback_to("sp_quote\"test")
+  sess.release_savepoint("sp_quote\"test")
+  sess.commit()
+  let count_q : @exec.Query[Int64] = @exec.Query::from_cursor(
+    "SELECT COUNT(*) FROM users",
+    [],
+    cur => cur.get_int64(0),
+  )
+  assert_eq(@exec.fetch_one(db, count_q), 2L)
+}
+
+///|
+suberror AppRollback {
+  Aborted
+}
+
+///|
+test "sqlite driver: FromCursor UInt64, nested with_tx savepoints, and fetch_one short-circuit" {
+  let db = @sqlite.SqliteDb::open_memory()
+  defer db.close()
+  db.exec_raw(
+    "CREATE TABLE items (id INTEGER PRIMARY KEY, bits INTEGER, opt_bits INTEGER)",
+  )
+  let sess = @exec.Session::new(db)
+  // Nested with_tx: inner custom domain error rolls back to SAVEPOINT, outer commits
+  sess.with_tx(
+    fn() raise {
+      ignore(
+        sess.exec_sql(
+          "INSERT INTO items (id, bits, opt_bits) VALUES (?1, ?2, ?3)",
+          params=[Int64(1L), UInt64(123456789UL), Null],
+        ),
+      )
+      let inner_rolled = try {
+        sess.with_tx(
+          fn() raise {
+            ignore(
+              sess.exec_sql(
+                "INSERT INTO items (id, bits, opt_bits) VALUES (?1, ?2, ?3)",
+                params=[Int64(2L), UInt64(999UL), UInt64(42UL)],
+              ),
+            )
+            raise Aborted
+          },
+        )
+        false
+      } catch {
+        Aborted => true
+        _ => false
+      }
+      assert_true(inner_rolled)
+      ignore(
+        sess.exec_sql(
+          "INSERT INTO items (id, bits, opt_bits) VALUES (?1, ?2, ?3)",
+          params=[Int64(3L), UInt64(77UL), UInt64(88UL)],
+        ),
+      )
+    },
+  )
+  let q : @exec.Query[(UInt64, UInt64?)] = @exec.Query::from_cursor(
+    "SELECT bits, opt_bits FROM items ORDER BY id ASC",
+    [],
+    cur => (
+      @exec.FromCursor::from_cursor(cur, 0),
+      @exec.FromCursor::from_cursor(cur, 1),
+    ),
+  )
+  let rows = @exec.fetch_all(db, q)
+  assert_eq(rows, [(123456789UL, None), (77UL, Some(88UL))])
+  let mut too_many = false
+  ignore(@exec.fetch_one(db, q)) catch {
+    @exec.TooManyRows(count=2) => too_many = true
+    _ => ()
+  }
+  assert_true(too_many)
+}
+
+///|
+test "sqlite driver: interior NUL rejection in open, exec_raw, and prepare" {
+  let db = @sqlite.SqliteDb::open_memory()
+  defer db.close()
+  db.exec_raw("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+
+  let nul_cases : Array[#(run : () -> Unit raise @exec.ExecError)] = [
+    #(
+      run = () => {
+        let bad_db = @sqlite.SqliteDb::open("bad\u{0}.db")
+        bad_db.close()
+      },
+    ),
+    #(
+      run = () => db.exec_raw(
+        "INSERT INTO t (id) VALUES (1)\u{0}; DROP TABLE t",
+      ),
+    ),
+    #(
+      run = () => {
+        ignore(
+          db.query_cursor_sql(
+            "SELECT id FROM t\u{0} WHERE 1=0",
+            [],
+            cur => cur.get_int64(0),
+          ),
+        )
+      },
+    ),
+  ]
+  for c in nul_cases {
+    let mut err_msg : String? = None
+    (c.run)() catch {
+      @exec.Backend(message~) => err_msg = Some(message)
+      _ => ()
+    }
+    assert_true(err_msg is Some(m) && m.contains("interior NUL"))
+  }
+
+  // Table remains intact and empty after rejected calls
+  let cnt = db.query_cursor_sql(
+    "SELECT COUNT(*) FROM t",
+    [],
+    cur => cur.get_int64(0),
+  )
+  assert_eq(cnt, [0L])
+}
+
+///|
+test "sqlite driver: is_closed, idempotent double close, and with_sqlite_db RAII" {
+  let db = @sqlite.SqliteDb::open_memory()
+  assert_eq(db.is_closed(), false)
+  db.exec_raw("CREATE TABLE kv (k TEXT PRIMARY KEY)")
+  db.close()
+  assert_true(db.is_closed())
+  // Second close must be a safe no-op
+  db.close()
+  assert_true(db.is_closed())
+
+  // Operations on closed handle must fail with Backend error
+  let mut closed_err : String? = None
+  db.exec_raw("SELECT 1") catch {
+    @exec.Backend(message~) => closed_err = Some(message)
+    _ => ()
+  }
+  assert_true(closed_err is Some(m) && m.contains("closed"))
+
+  // with_sqlite_db RAII closes handle on normal return
+  let mut captured : @sqlite.SqliteDb? = None
+  let total = @sqlite.with_sqlite_db(
+    fn() raise { @sqlite.SqliteDb::open_memory() },
+    fn(conn) raise {
+      captured = Some(conn)
+      assert_eq(conn.is_closed(), false)
+      conn.exec_raw("CREATE TABLE nums (v INTEGER NOT NULL)")
+      conn.exec_raw("INSERT INTO nums (v) VALUES (10), (32)")
+      let res = conn.query_cursor_sql(
+        "SELECT SUM(v) FROM nums",
+        [],
+        cur => cur.get_int64(0),
+      )
+      res[0]
+    },
+  )
+  assert_eq(total, 42L)
+  assert_true(captured is Some(c) && c.is_closed())
+
+  // with_sqlite_db RAII closes handle on error unwinding
+  let mut captured_err_db : @sqlite.SqliteDb? = None
+  let mut saw_abort = false
+  try {
+    @sqlite.with_sqlite_db(
+      fn() raise { @sqlite.SqliteDb::open_memory() },
+      fn(conn) raise {
+        captured_err_db = Some(conn)
+        assert_eq(conn.is_closed(), false)
+        raise Aborted
+      },
+    )
+  } catch {
+    Aborted => saw_abort = true
+    _ => ()
+  }
+  assert_true(saw_abort)
+  assert_true(captured_err_db is Some(c) && c.is_closed())
+}

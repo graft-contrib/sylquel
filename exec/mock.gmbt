@@ -1,0 +1,96 @@
+///|
+/// Deterministic in-memory mock `Executor` for tests and offline verification.
+pub struct MockExecutor {
+  dialect : @ast.Dialect
+  priv responses : Array[Array[Row]]
+  priv affected : Array[UInt64]
+  priv history : Array[@ast.RenderedSql]
+}
+
+///|
+/// Creates a `MockExecutor` targeting `dialect` (defaults to `Postgres`).
+pub fn MockExecutor::new(dialect~ : @ast.Dialect = Postgres) -> MockExecutor {
+  { dialect, responses: [], affected: [], history: [], }
+}
+
+///|
+/// Enqueues a row set to be returned by the next `query_rows` call.
+pub fn MockExecutor::push_rows(self : MockExecutor, rows : Array[Row]) -> Unit {
+  self.responses.push(rows)
+}
+
+///|
+/// Enqueues an affected row count to be returned by the next `exec_stmt` call.
+pub fn MockExecutor::push_affected(
+  self : MockExecutor,
+  count : UInt64,
+) -> Unit {
+  self.affected.push(count)
+}
+
+///|
+/// Returns all rendered SQL statements recorded so far.
+pub fn MockExecutor::history(self : MockExecutor) -> Array[@ast.RenderedSql] {
+  self.history
+}
+
+///|
+/// Returns the most recently executed SQL statement, if any.
+pub fn MockExecutor::last_sql(self : MockExecutor) -> @ast.RenderedSql? {
+  if self.history.is_empty() {
+    None
+  } else {
+    Some(self.history[self.history.length() - 1])
+  }
+}
+
+///|
+fn MockExecutor::next_query_batch(
+  self : MockExecutor,
+  sql : @ast.RenderedSql,
+) -> #(rows : Array[Row], count : Int32) {
+  self.history.push(sql)
+  let rows = if self.responses.is_empty() {
+    []
+  } else {
+    self.responses.remove(0)
+  }
+  #(rows = rows, count = rows.length())
+}
+
+///|
+pub impl Executor for MockExecutor with fn dialect(self) {
+  self.dialect
+}
+
+///|
+pub impl Executor for MockExecutor with fn query_rows(self, sql) {
+  self.next_query_batch(sql).rows
+}
+
+///|
+pub impl Executor for MockExecutor with fn for_each_cursor(
+  self,
+  sql,
+  visit,
+) -> Unit raise ExecError {
+  let batch = self.next_query_batch(sql)
+  for row in batch.rows {
+    let keep_going = visit(row) catch {
+      e => raise Decode(e)
+    }
+    if !keep_going {
+      break
+    }
+  }
+}
+
+///|
+pub impl Executor for MockExecutor with fn exec_stmt(self, sql) {
+  self.history.push(sql)
+  if self.affected.is_empty() {
+    0UL
+  } else {
+    self.affected.remove(0)
+  }
+}

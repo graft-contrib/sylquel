@@ -1,0 +1,376 @@
+///|
+fn append_dyn_and(prev : @ast.SqlExpr?, cond : DynExpr) -> @ast.SqlExpr {
+  match prev {
+    Some(p) => .Binary(p, And, cond.inner)
+    None => cond.inner
+  }
+}
+
+///|
+/// Fluent builder for dynamic `SELECT` statements.
+struct SelectBuilder {
+  ctes : Array[@ast.Cte]
+  distinct : Bool
+  items : Array[@ast.SelectItem]
+  from : @ast.TableRef?
+  where_ : @ast.SqlExpr?
+  group_by : Array[@ast.SqlExpr]
+  having : @ast.SqlExpr?
+  order_by : Array[@ast.OrderItem]
+  limit : @ast.SqlExpr?
+  offset : @ast.SqlExpr?
+  set_ops : Array[(@ast.SetOp, @ast.SelectStmt)]
+}
+
+///|
+/// Starts a `SELECT` query with the given projected items.
+pub fn select(items : Array[@ast.SelectItem]) -> SelectBuilder {
+  {
+    ctes: [],
+    distinct: false,
+    items,
+    from: None,
+    where_: None,
+    group_by: [],
+    having: None,
+    order_by: [],
+    limit: None,
+    offset: None,
+    set_ops: [],
+  }
+}
+
+///|
+/// Starts a `SELECT DISTINCT` query with the given projected items.
+pub fn select_distinct(items : Array[@ast.SelectItem]) -> SelectBuilder {
+  {
+    ctes: [],
+    distinct: true,
+    items,
+    from: None,
+    where_: None,
+    group_by: [],
+    having: None,
+    order_by: [],
+    limit: None,
+    offset: None,
+    set_ops: [],
+  }
+}
+
+///|
+pub fn SelectBuilder::with_cte(
+  self : SelectBuilder,
+  name : String,
+  query : @ast.SelectStmt,
+  columns~ : Array[String] = [],
+) -> SelectBuilder {
+  let ctes = self.ctes.copy()
+  ctes.push({ name, columns, query, recursive: false, })
+  { ..self, ctes, }
+}
+
+///|
+pub fn SelectBuilder::with_recursive_cte(
+  self : SelectBuilder,
+  name : String,
+  query : @ast.SelectStmt,
+  columns~ : Array[String] = [],
+) -> SelectBuilder {
+  let ctes = self.ctes.copy()
+  ctes.push({ name, columns, query, recursive: true, })
+  { ..self, ctes, }
+}
+
+///|
+pub fn SelectBuilder::from(
+  self : SelectBuilder,
+  table : String,
+  alias_? : String,
+) -> SelectBuilder {
+  { ..self, from: Some(@ast.Table(schema=None, name=table, alias_~)), }
+}
+
+///|
+pub fn SelectBuilder::from_subquery(
+  self : SelectBuilder,
+  sub : @ast.SelectStmt,
+  alias_ : String,
+) -> SelectBuilder {
+  { ..self, from: Some(@ast.Subquery(sub, alias_~)), }
+}
+
+///|
+fn SelectBuilder::join_with(
+  self : SelectBuilder,
+  kind : @ast.JoinKind,
+  table : String,
+  alias_ : String?,
+  on : DynExpr,
+) -> SelectBuilder {
+  let right = @ast.Table(schema=None, name=table, alias_~)
+  let next_from : @ast.TableRef = match self.from {
+    Some(left) => .Joined(left~, kind~, right~, on=Some(on.inner))
+    None => right
+  }
+  { ..self, from: Some(next_from), }
+}
+
+///|
+const DynSelectJoins = @gen.dyn_join_ops! {
+  inner_join:Inner,
+  left_join:Left,
+  right_join:Right,
+  full_join:Full,
+}
+
+///|
+pub fn SelectBuilder::where_(
+  self : SelectBuilder,
+  cond : DynExpr,
+) -> SelectBuilder {
+  { ..self, where_: Some(append_dyn_and(self.where_, cond)), }
+}
+
+///|
+pub fn SelectBuilder::group_by(
+  self : SelectBuilder,
+  exprs : Array[DynExpr],
+) -> SelectBuilder {
+  let group_by = self.group_by.copy()
+  for e in exprs {
+    group_by.push(e.inner)
+  }
+  { ..self, group_by, }
+}
+
+///|
+pub fn SelectBuilder::having(
+  self : SelectBuilder,
+  cond : DynExpr,
+) -> SelectBuilder {
+  { ..self, having: Some(append_dyn_and(self.having, cond)), }
+}
+
+///|
+pub fn SelectBuilder::order_by(
+  self : SelectBuilder,
+  items : Array[@ast.OrderItem],
+) -> SelectBuilder {
+  let order_by = self.order_by.copy()
+  for it in items {
+    order_by.push(it)
+  }
+  { ..self, order_by, }
+}
+
+///|
+pub fn SelectBuilder::limit(
+  self : SelectBuilder,
+  count : Int64,
+) -> SelectBuilder {
+  { ..self, limit: Some(@ast.Param(Int64(count))), }
+}
+
+///|
+pub fn SelectBuilder::offset(
+  self : SelectBuilder,
+  count : Int64,
+) -> SelectBuilder {
+  { ..self, offset: Some(@ast.Param(Int64(count))), }
+}
+
+///|
+pub fn SelectBuilder::union(
+  self : SelectBuilder,
+  other : SelectBuilder,
+) -> SelectBuilder {
+  let set_ops = self.set_ops.copy()
+  set_ops.push((@ast.Union, other.build()))
+  { ..self, set_ops, }
+}
+
+///|
+pub fn SelectBuilder::union_all(
+  self : SelectBuilder,
+  other : SelectBuilder,
+) -> SelectBuilder {
+  let set_ops = self.set_ops.copy()
+  set_ops.push((@ast.UnionAll, other.build()))
+  { ..self, set_ops, }
+}
+
+///|
+pub fn SelectBuilder::build(self : SelectBuilder) -> @ast.SelectStmt {
+  {
+    ctes: self.ctes,
+    distinct: self.distinct,
+    items: self.items,
+    from: self.from,
+    where_: self.where_,
+    group_by: self.group_by,
+    having: self.having,
+    order_by: self.order_by,
+    limit: self.limit,
+    offset: self.offset,
+    set_ops: self.set_ops,
+  }
+}
+
+///|
+pub fn SelectBuilder::render(
+  self : SelectBuilder,
+  dialect : @ast.Dialect,
+) -> @ast.RenderedSql {
+  @ast.render_select(self.build(), dialect)
+}
+
+///|
+pub fn SelectBuilder::verify(
+  self : SelectBuilder,
+) -> Unit raise @ast.SqlSemanticError {
+  @ast.verify_select(self.build())
+}
+
+///|
+pub fn[R : @exec.FromRow] SelectBuilder::to_query(
+  self : SelectBuilder,
+) -> @exec.Query[R] {
+  @exec.Query::select(self.build())
+}
+
+///|
+pub fn[R] SelectBuilder::to_query_with(
+  self : SelectBuilder,
+  decode : (@exec.Row) -> R raise @exec.DecodeError,
+) -> @exec.Query[R] {
+  @exec.Query::with_decoder(Select(self.build()), decode)
+}
+
+///|
+/// Fluent builder for dynamic `INSERT` statements.
+struct InsertBuilder {
+  table : String
+  columns : Array[String]
+  values : Array[Array[@ast.SqlExpr]]
+  returning : Array[@ast.SelectItem]
+}
+
+///|
+pub fn insert_into(table : String) -> InsertBuilder {
+  { table, columns: [], values: [], returning: [], }
+}
+
+///|
+pub fn InsertBuilder::columns(
+  self : InsertBuilder,
+  cols : Array[String],
+) -> InsertBuilder {
+  { ..self, columns: cols, }
+}
+
+///|
+pub fn InsertBuilder::values(
+  self : InsertBuilder,
+  row : Array[DynExpr],
+) -> InsertBuilder {
+  let values = self.values.copy()
+  values.push(row.map(e => e.inner))
+  { ..self, values, }
+}
+
+///|
+pub fn InsertBuilder::build(self : InsertBuilder) -> @ast.Statement {
+  .Insert(
+    {
+      table: Table(schema=None, name=self.table, alias_=None),
+      columns: self.columns,
+      values: self.values,
+      returning: self.returning,
+    },
+  )
+}
+
+///|
+/// Fluent builder for dynamic `UPDATE` statements.
+struct UpdateBuilder {
+  table : String
+  assignments : Array[(String, @ast.SqlExpr)]
+  where_ : @ast.SqlExpr?
+  returning : Array[@ast.SelectItem]
+}
+
+///|
+pub fn update_table(table : String) -> UpdateBuilder {
+  { table, assignments: [], where_: None, returning: [], }
+}
+
+///|
+pub fn UpdateBuilder::set(
+  self : UpdateBuilder,
+  column : String,
+  expr : DynExpr,
+) -> UpdateBuilder {
+  let assignments = self.assignments.copy()
+  assignments.push((column, expr.inner))
+  { ..self, assignments, }
+}
+
+///|
+pub fn UpdateBuilder::where_(
+  self : UpdateBuilder,
+  cond : DynExpr,
+) -> UpdateBuilder {
+  { ..self, where_: Some(append_dyn_and(self.where_, cond)), }
+}
+
+///|
+pub fn UpdateBuilder::build(self : UpdateBuilder) -> @ast.Statement {
+  .Update(
+    {
+      table: Table(schema=None, name=self.table, alias_=None),
+      assignments: self.assignments,
+      where_: self.where_,
+      returning: self.returning,
+    },
+  )
+}
+
+///|
+/// Fluent builder for dynamic `DELETE` statements.
+struct DeleteBuilder {
+  table : String
+  where_ : @ast.SqlExpr?
+  returning : Array[@ast.SelectItem]
+}
+
+///|
+pub fn delete_from(table : String) -> DeleteBuilder {
+  { table, where_: None, returning: [], }
+}
+
+///|
+pub fn DeleteBuilder::where_(
+  self : DeleteBuilder,
+  cond : DynExpr,
+) -> DeleteBuilder {
+  { ..self, where_: Some(append_dyn_and(self.where_, cond)), }
+}
+
+///|
+pub fn DeleteBuilder::build(self : DeleteBuilder) -> @ast.Statement {
+  .Delete(
+    {
+      table: Table(schema=None, name=self.table, alias_=None),
+      where_: self.where_,
+      returning: self.returning,
+    },
+  )
+}
+
+///|
+const DynDmlBuilders = @gen.dyn_dml_ops! {
+  InsertBuilder,
+  UpdateBuilder,
+  DeleteBuilder,
+}

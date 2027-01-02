@@ -1,0 +1,119 @@
+///|
+/// A single result row returned by an `Executor`.
+pub struct Row {
+  columns : Array[String]
+  values : Array[@ast.SqlValue]
+}
+
+///|
+/// Constructs a `Row` from aligned column names and values.
+pub fn Row::from_values(
+  columns : Array[String],
+  values : Array[@ast.SqlValue],
+) -> Row {
+  { columns, values, }
+}
+
+///|
+/// Number of columns in the row.
+pub fn Row::length(self : Row) -> Int32 {
+  self.values.length()
+}
+
+///|
+/// Returns the column name at `index`, or `None` if out of bounds.
+pub fn Row::column_name(self : Row, index : Int32) -> String? {
+  if index >= 0 && index < self.columns.length() {
+    Some(self.columns[index])
+  } else {
+    None
+  }
+}
+
+///|
+fn Row::slot_at(self : Row, index : Int32) -> #(
+  name : String,
+  value : @ast.SqlValue,
+) raise DecodeError {
+  if index < 0 || index >= self.values.length() {
+    raise ColumnOutOfBounds(index~, length=self.values.length())
+  }
+  let name = match self.column_name(index) {
+    Some(n) => n
+    None => "#\{index}"
+  }
+  #(name = name, value = self.values[index])
+}
+
+///|
+/// Returns the raw `SqlValue` at positional column `index`.
+pub fn Row::get_at(
+  self : Row,
+  index : Int32,
+) -> @ast.SqlValue raise DecodeError {
+  self.slot_at(index).value
+}
+
+///|
+/// Returns the raw `SqlValue` for column `name`.
+pub fn Row::get_by_name(
+  self : Row,
+  name : String,
+) -> @ast.SqlValue raise DecodeError {
+  for i, col in self.columns {
+    if col == name {
+      return self.get_at(i)
+    }
+  }
+  raise MissingColumn(name~)
+}
+
+///|
+/// Decodes the value at positional column `index`.
+pub fn[T : FromSql] Row::decode_at(
+  self : Row,
+  index : Int32,
+) -> T raise DecodeError {
+  let slot = self.slot_at(index)
+  T::from_sql(slot.value, column=slot.name)
+}
+
+///|
+/// Decodes the value for column `name`.
+pub fn[T : FromSql] Row::decode(
+  self : Row,
+  name : String,
+) -> T raise DecodeError {
+  let v = self.get_by_name(name)
+  T::from_sql(v, column=name)
+}
+
+///|
+/// Decodes an entire result `Row` into a MoonBit type.
+pub(open) trait FromRow {
+  fn from_row(Row) -> Self raise DecodeError
+}
+
+///|
+const ScalarFromRowImpls = @gen.sql_from_row_scalars! {
+  Bool, Int32, Int64, UInt64, Double, String, Bytes,
+}
+
+///|
+pub impl[T : FromSql] FromRow for T? with fn from_row(row) {
+  row.decode_at(0)
+}
+
+///|
+pub impl[A : FromSql, B : FromSql] FromRow for (A, B) with fn from_row(row) {
+  (row.decode_at(0), row.decode_at(1))
+}
+
+///|
+pub impl[A : FromSql, B : FromSql, C : FromSql] FromRow for (
+  A,
+  B,
+  C,
+) with fn from_row(row) {
+  (row.decode_at(0), row.decode_at(1), row.decode_at(2))
+}

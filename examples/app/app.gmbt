@@ -1,0 +1,75 @@
+///|
+#derive(Eq, Debug)
+#@sylquel.table("accounts", pk="id")
+pub(all) struct Account {
+  id : Int64
+  name : String
+  dept : String
+  secret : String
+}
+
+///|
+#derive(Eq, Debug)
+#@sylquel.table("teams", pk="id")
+pub(all) struct Team {
+  id : Int64
+  title : String
+}
+
+///|
+/// Dialect-agnostic `select!` query: pre-rendered statically for Postgres,
+/// SQLite, and MySQL and dispatched on `db.dialect()` at execution time.
+pub const EngAccounts = @sylquel.select! {
+  from accounts as a
+  left_join teams as t on a.dept == t.title
+  select {
+    id: a.id,
+    name: a.name,
+    team: t.title,
+  }
+  where a.id >= :min_id && a.dept == 'eng'
+  order_by a.id asc
+}
+
+///|
+/// Dialect-agnostic inline `sql$|` query: `ILIKE` lowers natively on Postgres
+/// and to `LOWER(...) LIKE LOWER(...)` on SQLite automatically.
+pub fn search_accounts(pat : String) -> @sylquel.Query[Account] {
+  @sylquel.sql$|SELECT id, name, dept, secret
+    $|FROM accounts
+    $|WHERE name ILIKE \{pat}
+}
+
+///|
+/// Zero-macro `sylquel/row` projection: statically strips `secret` via
+/// `@tuple.Drop` (`RowQuery[@tuple.Drop[FromStruct[Account], ("secret",)]]`).
+pub fn public_accounts(min_id : Int64) using (db : @sylquel.Session) -> Array[#(
+  id : Int64,
+  name : String,
+  dept : String,
+)] raise @sylquel.ExecError {
+  @row.from[Account]("accounts", alias_="a").filter(a => a.id.ge(min_id)).drop[(
+    "secret",
+  )]().order_by(a => [a.id.asc()]).fetch_all(db)
+}
+
+///|
+/// Partial typed update via `@row.Patch[Account]`: only `Some(...)` fields
+/// appear in `SET`, and `WHERE` is kind-checked against `Account`'s columns.
+pub fn rename_account(id : Int64, name : String) using (
+  db : @sylquel.Session,
+) -> UInt64 raise @sylquel.ExecError {
+  let q = @row.update_patch[Account](
+    "accounts",
+    #(id = None, name = Some(name), dept = None, secret = None),
+    a => a.id.eq(id),
+  )
+  @sylquel.exec_update(q)
+}
+
+///|
+pub fn find_account(id : Int64) using (
+  db : @sylquel.Session,
+) -> Account? raise @sylquel.ExecError {
+  @sylquel.find_by_id(Account::table_meta(), id)
+}

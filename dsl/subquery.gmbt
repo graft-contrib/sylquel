@@ -1,0 +1,50 @@
+///|
+/// Typed subquery carrying value type `T` and cardinality phantom `Card` (`One` or `Many`).
+struct Subquery[T, Card] {
+  stmt : @ast.SelectStmt
+  _ty : T?
+  _card : Card?
+}
+
+///|
+/// Internal constructor lifting a validated `@ast.SelectStmt` into `Subquery[T, Card]`.
+#doc(hidden)
+pub fn[T, Card] Subquery::from_stmt(
+  stmt : @ast.SelectStmt,
+) -> Subquery[T, Card] {
+  { stmt, _ty: None, _card: None, }
+}
+
+///|
+/// Extracts the underlying `@ast.SelectStmt` from this `Subquery`.
+pub fn[T, Card] Subquery::to_select(
+  self : Subquery[T, Card],
+) -> @ast.SelectStmt {
+  self.stmt
+}
+
+///|
+/// Converts a guaranteed-single-row (`One`) subquery into a typed scalar expression.
+pub fn[T] scalar_subquery(sub : Subquery[T, One]) -> Expr[T, Scalar] {
+  Expr::from_ast(.Subquery(sub.stmt), Scalar::{ })
+}
+
+///|
+/// Builds a typed `col IN (subquery)` predicate accepting any subquery cardinality.
+pub fn[T, Card] TypedCol::in_subquery(
+  self : TypedCol[T],
+  sub : Subquery[T, Card],
+  negated~ : Bool = false,
+) -> Expr[Bool, Col] {
+  self.expr().in_subquery(sub, negated~)
+}
+
+///|
+/// Builds a typed `expr IN (subquery)` predicate preserving semantic kind `K`.
+pub fn[T, K, Card] Expr::in_subquery(
+  self : Expr[T, K],
+  sub : Subquery[T, Card],
+  negated~ : Bool = false,
+) -> Expr[Bool, K] {
+  Expr::from_ast(.InSubquery(self.ast, sub.stmt, negated~), self.kind)
+}

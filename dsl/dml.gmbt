@@ -1,0 +1,332 @@
+///|
+fn append_filter_expr(
+  prev : @ast.SqlExpr?,
+  cond : @ast.SqlExpr,
+) -> @ast.SqlExpr {
+  match prev {
+    Some(p) => .Binary(p, And, cond)
+    None => cond
+  }
+}
+
+///|
+/// Shifts 1-based positional placeholders (`$N` in Postgres, `?N` in Sqlite) by
+/// `base_idx`, skipping single-quoted `'...'` SQL string literals (including
+/// `''` escapes) and quoted identifiers (`"..."` / `` `...` ``).
+fn shift_returning_placeholders(
+  expr_sql : String,
+  dialect : @ast.Dialect,
+  base_idx : Int32,
+) -> String {
+  if base_idx <= 0 || dialect == Mysql {
+    return expr_sql
+  }
+  let shifted = StringBuilder()
+  let len = expr_sql.length()
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = expr_sql.code_unit_at(i)
+    if cu == 0x27 || cu == 0x22 || cu == 0x60 {
+      // Copy quoted string literal / identifier verbatim, honoring doubled escapes.
+      shifted.write_char(cu.to_int().unsafe_to_char())
+      i += 1
+      while i < len {
+        let qcu = expr_sql.code_unit_at(i)
+        shifted.write_char(qcu.to_int().unsafe_to_char())
+        i += 1
+        if qcu == cu {
+          if i < len && expr_sql.code_unit_at(i) == cu {
+            shifted.write_char(cu.to_int().unsafe_to_char())
+            i += 1
+          } else {
+            break
+          }
+        }
+      }
+      continue
+    }
+    if (dialect == Postgres && cu == 0x24) ||
+      (dialect == Sqlite && cu == 0x3f) {
+      let mut j = i + 1
+      let mut n = 0
+      while j < len &&
+        expr_sql.code_unit_at(j) >= 0x30 &&
+        expr_sql.code_unit_at(j) <= 0x39 {
+        n = n * 10 + (expr_sql.code_unit_at(j).to_int() - 0x30)
+        j += 1
+      }
+      if j > i + 1 {
+        shifted.write_char(cu.to_int().unsafe_to_char())
+        shifted.write_string((n + base_idx).to_string())
+        i = j
+        continue
+      }
+    }
+    shifted.write_char(cu.to_int().unsafe_to_char())
+    i += 1
+  }
+  shifted.to_string()
+}
+
+///|
+fn render_returning_clause(
+  items : Array[@ast.SelectItem],
+  dialect : @ast.Dialect,
+  params : Array[@ast.SqlValue],
+) -> String {
+  if items.is_empty() {
+    return ""
+  }
+  let parts : Array[String] = []
+  for it in items {
+    let rendered = @ast.render_expr(it.expr, dialect)
+    let mut expr_sql = rendered.sql
+    if !rendered.params.is_empty() {
+      let base_idx = params.length()
+      for p in rendered.params {
+        params.push(p)
+      }
+      expr_sql = shift_returning_placeholders(expr_sql, dialect, base_idx)
+    }
+    match it.alias_ {
+      Some(a) => parts.push("\{expr_sql} AS \{@ast.quote_ident(dialect, a)}")
+      None => parts.push(expr_sql)
+    }
+  }
+  " RETURNING " + parts.join(", ")
+}
+
+///|
+/// Static typed `INSERT` builder with typed `set_val`, `ON CONFLICT ... DO UPDATE`, and `RETURNING`.
+struct InsertQuery {
+  table : String
+  columns : Array[String]
+  rows : Array[Array[@ast.SqlExpr]]
+  conflict_cols : Array[String]
+  update_cols : Array[String]
+  returning : Array[@ast.SelectItem]
+}
+
+///|
+/// Starts a typed `INSERT INTO table` statement.
+pub fn insert_into(table : String) -> InsertQuery {
+  {
+    table,
+    columns: [],
+    rows: [],
+    conflict_cols: [],
+    update_cols: [],
+    returning: [],
+  }
+}
+
+///|
+#doc(hidden)
+pub fn InsertQuery::from_row_parts(
+  table : String,
+  columns : Array[String],
+  vals : Array[@ast.SqlExpr],
+) -> InsertQuery {
+  {
+    table,
+    columns,
+    rows: [vals],
+    conflict_cols: [],
+    update_cols: [],
+    returning: [],
+  }
+}
+
+///|
+/// Declares the column order for inserted values.
+pub fn InsertQuery::columns(
+  self : InsertQuery,
+  cols : Array[String],
+) -> InsertQuery {
+  { ..self, columns: cols, }
+}
+
+///|
+/// Appends a single row of parameterized SQL values.
+pub fn InsertQuery::values(
+  self : InsertQuery,
+  vals : Array[@ast.SqlValue],
+) -> InsertQuery {
+  let next = self.rows.copy()
+  next.push(vals.map(v => @ast.SqlExpr::Param(v)))
+  { ..self, rows: next, }
+}
+
+///|
+/// Binds a typed column and value into a single-row `INSERT` without manual `SqlValue` wrapping.
+pub fn[T : @exec.ToSql] InsertQuery::set_val(
+  self : InsertQuery,
+  col : TypedCol[T],
+  value : T,
+) -> InsertQuery {
+  let next_cols = self.columns.copy()
+  next_cols.push(col.name)
+  let next_rows = self.rows.copy()
+  if next_rows.is_empty() {
+    next_rows.push([@ast.Param(value.to_sql())])
+  } else {
+    let row0 = next_rows[0].copy()
+    row0.push(@ast.Param(value.to_sql()))
+    next_rows[0] = row0
+  }
+  { ..self, columns: next_cols, rows: next_rows, }
+}
+
+///|
+/// Configures `ON CONFLICT (conflict_cols) DO UPDATE SET col = excluded.col, ...`.
+pub fn InsertQuery::on_conflict_do_update(
+  self : InsertQuery,
+  conflict_cols : Array[String],
+  update_cols : Array[String],
+) -> InsertQuery {
+  { ..self, conflict_cols, update_cols, }
+}
+
+///|
+/// Builds the AST statement (valid for plain `INSERT` and `INSERT ... RETURNING`).
+pub fn InsertQuery::to_stmt(self : InsertQuery) -> @ast.Statement {
+  .Insert(
+    {
+      table: Table(schema=None, name=self.table, alias_=None),
+      columns: self.columns,
+      values: self.rows,
+      returning: self.returning,
+    },
+  )
+}
+
+///|
+/// Renders dialect-specific parameterized SQL including `ON CONFLICT ... DO UPDATE` and `RETURNING`.
+pub fn InsertQuery::render(
+  self : InsertQuery,
+  dialect : @ast.Dialect,
+) -> @ast.RenderedSql {
+  if self.conflict_cols.is_empty() {
+    return @ast.render_statement(self.to_stmt(), dialect)
+  }
+  let base_stmt : @ast.Statement = Insert(
+    {
+      table: Table(schema=None, name=self.table, alias_=None),
+      columns: self.columns,
+      values: self.rows,
+      returning: [],
+    },
+  )
+  let base = @ast.render_statement(base_stmt, dialect)
+  let params = base.params.copy()
+  let q = fn(id : String) -> String { @ast.quote_ident(dialect, id) }
+  let ccols = self.conflict_cols.map(q).join(", ")
+  let conflict_suffix = if self.update_cols.is_empty() {
+    match dialect {
+      Mysql =>
+        " ON DUPLICATE KEY UPDATE \{q(self.conflict_cols[0])} = \{q(self.conflict_cols[0])}"
+      Postgres | Sqlite => " ON CONFLICT (\{ccols}) DO NOTHING"
+    }
+  } else {
+    match dialect {
+      Mysql => {
+        let sets = self.update_cols.map(c => "\{q(c)} = VALUES(\{q(c)})").join(
+          ", ",
+        )
+        " ON DUPLICATE KEY UPDATE \{sets}"
+      }
+      Postgres | Sqlite => {
+        let sets = self.update_cols.map(c => "\{q(c)} = excluded.\{q(c)}").join(
+          ", ",
+        )
+        " ON CONFLICT (\{ccols}) DO UPDATE SET \{sets}"
+      }
+    }
+  }
+  let ret_suffix = render_returning_clause(self.returning, dialect, params)
+  { sql: base.sql + conflict_suffix + ret_suffix, params, }
+}
+
+///|
+/// Static typed `UPDATE` builder enforcing `Filterable` `WHERE` predicates and optional `RETURNING`.
+struct UpdateQuery {
+  table : String
+  assignments : Array[(String, @ast.SqlExpr)]
+  where_ : @ast.SqlExpr?
+  returning : Array[@ast.SelectItem]
+}
+
+///|
+pub fn update_table(table : String) -> UpdateQuery {
+  { table, assignments: [], where_: None, returning: [], }
+}
+
+///|
+#doc(hidden)
+pub fn UpdateQuery::from_parts(
+  table : String,
+  assignments : Array[(String, @ast.SqlExpr)],
+  where_ : @ast.SqlExpr?,
+) -> UpdateQuery {
+  { table, assignments, where_, returning: [], }
+}
+
+///|
+/// Returns the number of `SET` assignments in this `UPDATE`.
+pub fn UpdateQuery::assignment_count(self : UpdateQuery) -> Int {
+  self.assignments.length()
+}
+
+///|
+pub fn[T : @exec.ToSql] UpdateQuery::set_val(
+  self : UpdateQuery,
+  col : TypedCol[T],
+  value : T,
+) -> UpdateQuery {
+  let next = self.assignments.copy()
+  next.push((col.name, @ast.Param(value.to_sql())))
+  { ..self, assignments: next, }
+}
+
+///|
+pub fn UpdateQuery::to_stmt(self : UpdateQuery) -> @ast.Statement {
+  .Update(
+    {
+      table: Table(schema=None, name=self.table, alias_=None),
+      assignments: self.assignments,
+      where_: self.where_,
+      returning: self.returning,
+    },
+  )
+}
+
+///|
+/// Static typed `DELETE` builder enforcing `Filterable` `WHERE` predicates and optional `RETURNING`.
+struct DeleteQuery {
+  table : String
+  where_ : @ast.SqlExpr?
+  returning : Array[@ast.SelectItem]
+}
+
+///|
+pub fn delete_from(table : String) -> DeleteQuery {
+  { table, where_: None, returning: [], }
+}
+
+///|
+pub fn DeleteQuery::to_stmt(self : DeleteQuery) -> @ast.Statement {
+  .Delete(
+    {
+      table: Table(schema=None, name=self.table, alias_=None),
+      where_: self.where_,
+      returning: self.returning,
+    },
+  )
+}
+
+///|
+const DmlBuilderMethods = @gen.sql_dml_methods! {
+  InsertQuery:plain,
+  UpdateQuery:filter,
+  DeleteQuery:filter,
+}

@@ -1,0 +1,137 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/sylquel/dynamic"
+
+import {
+  "graft-contrib/sylquel/ast",
+  "graft-contrib/sylquel/exec",
+}
+
+// Values
+pub fn avg(DynExpr) -> DynExpr
+
+pub fn case_when(Array[(DynExpr, DynExpr)], else_? : DynExpr) -> DynExpr
+
+pub fn cast(DynExpr, String) -> DynExpr
+
+pub fn col(String) -> DynExpr
+
+pub fn count(DynExpr) -> DynExpr
+
+pub fn count_all() -> DynExpr
+
+pub fn count_distinct(DynExpr) -> DynExpr
+
+pub fn delete_from(String) -> DeleteBuilder
+
+pub fn exists(@ast.SelectStmt, negated? : Bool) -> DynExpr
+
+pub fn func(String, Array[DynExpr], distinct? : Bool) -> DynExpr
+
+pub fn insert_into(String) -> InsertBuilder
+
+pub fn max(DynExpr) -> DynExpr
+
+pub fn min(DynExpr) -> DynExpr
+
+pub fn null_val() -> DynExpr
+
+pub fn raw_expr(String) -> DynExpr raise @ast.SqlParseError
+
+pub fn select(Array[@ast.SelectItem]) -> SelectBuilder
+
+pub fn select_distinct(Array[@ast.SelectItem]) -> SelectBuilder
+
+pub fn star() -> DynExpr
+
+pub fn subquery(@ast.SelectStmt) -> DynExpr
+
+pub fn sum(DynExpr) -> DynExpr
+
+pub fn table_col(String, String) -> DynExpr
+
+pub fn table_star(String) -> DynExpr
+
+pub fn update_table(String) -> UpdateBuilder
+
+pub fn[T : @exec.ToSql] val(T) -> DynExpr
+
+// Errors
+
+// Types and methods
+type DeleteBuilder
+pub fn DeleteBuilder::build(Self) -> @ast.Statement
+pub fn DeleteBuilder::render(Self, @ast.Dialect) -> @ast.RenderedSql
+pub fn DeleteBuilder::returning(Self, Array[@ast.SelectItem]) -> Self
+pub fn DeleteBuilder::verify(Self) -> Unit raise @ast.SqlSemanticError
+pub fn DeleteBuilder::where_(Self, DynExpr) -> Self
+
+type DynExpr
+pub fn DynExpr::add(Self, Self) -> Self
+pub fn DynExpr::and_(Self, Self) -> Self
+pub fn DynExpr::as_(Self, String) -> @ast.SelectItem
+pub fn DynExpr::asc(Self) -> @ast.OrderItem
+pub fn DynExpr::between(Self, Self, Self, negated? : Bool) -> Self
+pub fn DynExpr::desc(Self) -> @ast.OrderItem
+pub fn DynExpr::div(Self, Self) -> Self
+pub fn DynExpr::eq(Self, Self) -> Self
+pub fn DynExpr::from_ast(@ast.SqlExpr) -> Self
+pub fn DynExpr::ge(Self, Self) -> Self
+pub fn DynExpr::gt(Self, Self) -> Self
+pub fn DynExpr::ilike(Self, Self, negated? : Bool) -> Self
+pub fn DynExpr::in_list(Self, Array[Self], negated? : Bool) -> Self
+pub fn DynExpr::is_not_null(Self) -> Self
+pub fn DynExpr::is_null(Self) -> Self
+pub fn DynExpr::le(Self, Self) -> Self
+pub fn DynExpr::like(Self, Self, negated? : Bool) -> Self
+pub fn DynExpr::lt(Self, Self) -> Self
+pub fn DynExpr::mul(Self, Self) -> Self
+pub fn DynExpr::ne(Self, Self) -> Self
+pub fn DynExpr::not_(Self) -> Self
+pub fn DynExpr::or_(Self, Self) -> Self
+pub fn DynExpr::over(Self, partition_by? : Array[Self], order_by? : Array[@ast.OrderItem]) -> Self
+pub fn DynExpr::sub(Self, Self) -> Self
+pub fn DynExpr::to_ast(Self) -> @ast.SqlExpr
+pub fn DynExpr::to_item(Self) -> @ast.SelectItem
+
+type InsertBuilder
+pub fn InsertBuilder::build(Self) -> @ast.Statement
+pub fn InsertBuilder::columns(Self, Array[String]) -> Self
+pub fn InsertBuilder::render(Self, @ast.Dialect) -> @ast.RenderedSql
+pub fn InsertBuilder::returning(Self, Array[@ast.SelectItem]) -> Self
+pub fn InsertBuilder::values(Self, Array[DynExpr]) -> Self
+pub fn InsertBuilder::verify(Self) -> Unit raise @ast.SqlSemanticError
+
+type SelectBuilder
+pub fn SelectBuilder::build(Self) -> @ast.SelectStmt
+pub fn SelectBuilder::from(Self, String, alias_? : String) -> Self
+pub fn SelectBuilder::from_subquery(Self, @ast.SelectStmt, String) -> Self
+pub fn SelectBuilder::full_join(Self, String, DynExpr, alias_? : String) -> Self
+pub fn SelectBuilder::group_by(Self, Array[DynExpr]) -> Self
+pub fn SelectBuilder::having(Self, DynExpr) -> Self
+pub fn SelectBuilder::inner_join(Self, String, DynExpr, alias_? : String) -> Self
+pub fn SelectBuilder::left_join(Self, String, DynExpr, alias_? : String) -> Self
+pub fn SelectBuilder::limit(Self, Int64) -> Self
+pub fn SelectBuilder::offset(Self, Int64) -> Self
+pub fn SelectBuilder::order_by(Self, Array[@ast.OrderItem]) -> Self
+pub fn SelectBuilder::render(Self, @ast.Dialect) -> @ast.RenderedSql
+pub fn SelectBuilder::right_join(Self, String, DynExpr, alias_? : String) -> Self
+pub fn[R : @exec.FromRow] SelectBuilder::to_query(Self) -> @exec.Query[R]
+pub fn[R] SelectBuilder::to_query_with(Self, (@exec.Row) -> R raise @exec.DecodeError) -> @exec.Query[R]
+pub fn SelectBuilder::union(Self, Self) -> Self
+pub fn SelectBuilder::union_all(Self, Self) -> Self
+pub fn SelectBuilder::verify(Self) -> Unit raise @ast.SqlSemanticError
+pub fn SelectBuilder::where_(Self, DynExpr) -> Self
+pub fn SelectBuilder::with_cte(Self, String, @ast.SelectStmt, columns? : Array[String]) -> Self
+pub fn SelectBuilder::with_recursive_cte(Self, String, @ast.SelectStmt, columns? : Array[String]) -> Self
+
+type UpdateBuilder
+pub fn UpdateBuilder::build(Self) -> @ast.Statement
+pub fn UpdateBuilder::render(Self, @ast.Dialect) -> @ast.RenderedSql
+pub fn UpdateBuilder::returning(Self, Array[@ast.SelectItem]) -> Self
+pub fn UpdateBuilder::set(Self, String, DynExpr) -> Self
+pub fn UpdateBuilder::verify(Self) -> Unit raise @ast.SqlSemanticError
+pub fn UpdateBuilder::where_(Self, DynExpr) -> Self
+
+// Type aliases
+
+// Traits

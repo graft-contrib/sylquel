@@ -1,0 +1,259 @@
+///|
+/// Schema-typed query state after `GROUP BY` (or `group_all`):
+/// - `S` is the pre-group source scope (single `NamedTuple` or `Tuple` of
+///   `NamedTuple`s), exposed ONLY as `AggCol`s inside `.having` and `.select`,
+/// - `G` is the grouped key schema (`ScalarRow[GExpr]`, or `#()` for `group_all`),
+///   exposed as full `Expr[V, @dsl.Col]` handles inside `.having` and `.select`.
+struct GroupedRowQuery[S, G] {
+  ctes : Array[@ast.Cte]
+  from : @ast.TableRef
+  distinct : Bool
+  source_tables : Array[Array[@ast.SelectItem]]
+  grouped_columns : Array[@ast.SelectItem]
+  where_ : @ast.SqlExpr?
+  group_by : Array[@ast.SqlExpr]
+  having : @ast.SqlExpr?
+  order_by : Array[@ast.OrderItem]
+  limit : @ast.SqlExpr?
+  offset : @ast.SqlExpr?
+  _source : S?
+  _group : G?
+}
+
+///|
+/// Low-level initializer entering grouped state with validated `GROUP BY` items.
+#doc(hidden)
+pub fn[S, G] grouped_query_from_buf(
+  q : RowQuery[S],
+  buf : SelectBuf,
+  _group : G?,
+) -> GroupedRowQuery[S, G] {
+  let group_exprs : Array[@ast.SqlExpr] = []
+  for it in buf.items {
+    group_exprs.push(it.expr)
+  }
+  {
+    ctes: q.ctes,
+    from: q.from,
+    distinct: q.distinct,
+    source_tables: q.tables,
+    grouped_columns: buf.items,
+    where_: q.where_,
+    group_by: concat_exprs(q.group_by, group_exprs),
+    having: q.having,
+    order_by: q.order_by,
+    limit: q.limit,
+    offset: q.offset,
+    _source: None,
+    _group: None,
+  }
+}
+
+///|
+/// Low-level initializer entering whole-table aggregate state (`G = #()`).
+#doc(hidden)
+pub fn[S, Empty] grouped_query_init_all(
+  q : RowQuery[S],
+  _empty : Empty?,
+) -> GroupedRowQuery[S, Empty] {
+  {
+    ctes: q.ctes,
+    from: q.from,
+    distinct: q.distinct,
+    source_tables: q.tables,
+    grouped_columns: [],
+    where_: q.where_,
+    group_by: q.group_by,
+    having: q.having,
+    order_by: q.order_by,
+    limit: q.limit,
+    offset: q.offset,
+    _source: None,
+    _group: None,
+  }
+}
+
+///|
+/// Low-level column lookup against grouped keys `G` returning `Expr[V, @dsl.Col]`.
+#doc(hidden)
+pub fn[S, G, V] grouped_query_key_col(
+  g : GroupedRowQuery[S, G],
+  name : String,
+  _ty : V?,
+) -> Expr[V, @dsl.Col] {
+  let (ast, order_ast) = lookup_expr_in_items(g.grouped_columns, name)
+  expr_from_ast(ast, @dsl.Col::{ }, order_ast?=order_ast)
+}
+
+///|
+/// Low-level column lookup against pre-group source table `table_idx` returning `AggCol[V]`.
+#doc(hidden)
+pub fn[S, G, V] grouped_query_agg_col(
+  g : GroupedRowQuery[S, G],
+  table_idx : Int,
+  name : String,
+  _ty : V?,
+) -> AggCol[V] {
+  let items = if table_idx >= 0 && table_idx < g.source_tables.length() {
+    g.source_tables[table_idx]
+  } else {
+    []
+  }
+  let (ast, _) = lookup_expr_in_items(items, name)
+  agg_col_from_ast(ast)
+}
+
+///|
+#doc(hidden)
+pub fn[S, G, K] grouped_query_append_having(
+  g : GroupedRowQuery[S, G],
+  cond : Expr[Bool, K],
+) -> GroupedRowQuery[S, G] {
+  { ..g, having: combine_where_opt(g.having, Some(cond.ast)), }
+}
+
+///|
+#doc(hidden)
+pub fn[S, G, Out] grouped_query_finish_select(
+  g : GroupedRowQuery[S, G],
+  buf : SelectBuf,
+  _out : Out?,
+) -> RowQuery[Out] {
+  {
+    ctes: g.ctes,
+    from: g.from,
+    distinct: g.distinct,
+    tables: [buf.items],
+    qualifiers: [None],
+    where_: g.where_,
+    group_by: g.group_by,
+    having: g.having,
+    order_by: g.order_by,
+    limit: g.limit,
+    offset: g.offset,
+    set_ops: [],
+    _schema: None,
+  }
+}
+
+///|
+fn[S, G, CurG : NamedTuple] grouped_key_cols_in(
+  g : GroupedRowQuery[S, G],
+) -> Cols[CurG] {
+  #inline match CurG {
+    #() => #()
+    #(K : V, ..Rest) =>
+      @tuple.cons_named[K](
+        grouped_query_key_col(g, @tuple.label_name[K](), (None : V?)),
+        grouped_key_cols_in[S, G, Rest](g),
+      )
+  }
+}
+
+///|
+fn[S, G, CurR : NamedTuple] agg_cols_at_table(
+  g : GroupedRowQuery[S, G],
+  table_idx : Int,
+) -> AggCols[CurR] {
+  #inline match CurR {
+    #() => #()
+    #(K : V, ..Rest) =>
+      @tuple.cons_named[K](
+        grouped_query_agg_col(
+          g,
+          table_idx,
+          @tuple.label_name[K](),
+          (None : V?),
+        ),
+        agg_cols_at_table[S, G, Rest](g, table_idx),
+      )
+  }
+}
+
+///|
+fn[OrigS, G, CurS] scope_agg_cols_at(
+  g : GroupedRowQuery[OrigS, G],
+  table_idx : Int,
+) -> ScopeAggCols[CurS] {
+  #inline match CurS {
+    R : NamedTuple => (agg_cols_at_table[OrigS, G, R](g, table_idx),)
+    () => ()
+    (H, ..Rest) =>
+      @tuple.cons_head(
+        agg_cols_at_table[OrigS, G, H](g, table_idx),
+        scope_agg_cols_at[OrigS, G, Rest](g, table_idx + 1),
+      )
+    _ => @graft.compile_error!("invalid grouped RowQuery scope")
+  }
+}
+
+///|
+fn[S, G : NamedTuple] grouped_args_for(
+  g : GroupedRowQuery[S, G],
+) -> GroupedArgs[S, G] {
+  #inline match G {
+    #() => scope_agg_cols_at[S, G, S](g, 0)
+    _ =>
+      @tuple.cons_head(
+        grouped_key_cols_in[S, G, G](g),
+        scope_agg_cols_at[S, G, S](g, 0),
+      )
+  }
+}
+
+///|
+/// Transitions a `RowQuery[S]` into a `GroupedRowQuery[S, ScalarRow[GExpr]]`
+/// grouped by the expressions returned in `f` (rejects `@dsl.Agg`/`@dsl.Win`).
+#graft.monomorph
+pub fn[S, GExpr : NamedTuple] RowQuery::group_by(
+  self : RowQuery[S],
+  f : Fn[ScopeCols[S], GExpr],
+) -> GroupedRowQuery[S, ScalarRow[GExpr]] {
+  let keys = @tuple.call_tupled(f, scope_cols_at[S, S](self, 0))
+  let buf = new_select_buf()
+  collect_select_items[GExpr](keys, buf)
+  grouped_query_from_buf(self, buf, (None : ScalarRow[GExpr]?))
+}
+
+///|
+/// Transitions a `RowQuery[S]` into a whole-table aggregate `GroupedRowQuery[S, #()]`
+/// where `.having` and `.select` receive source `AggCols` directly (zero unused `g`).
+#graft.monomorph
+pub fn[S] RowQuery::group_all(self : RowQuery[S]) -> GroupedRowQuery[S, #()] {
+  grouped_query_init_all(self, (None : Option[#()]))
+}
+
+///|
+/// Appends a `HAVING` predicate over grouped keys and aggregate expressions,
+/// rejecting ungrouped columns (`AggCol`) and window functions (`@dsl.Win`) at compile time.
+#graft.monomorph
+pub fn[S, G : NamedTuple, K] GroupedRowQuery::having(
+  self : GroupedRowQuery[S, G],
+  f : Fn[GroupedArgs[S, G], Expr[Bool, K]],
+) -> GroupedRowQuery[S, G] {
+  #inline match IsHavingAllowed[K] {
+    true => {
+      let cond = @tuple.call_tupled(f, grouped_args_for[S, G](self))
+      grouped_query_append_having(self, cond)
+    }
+    _ =>
+      @graft.compile_error!(
+        "HAVING predicate cannot contain window expressions",
+      )
+  }
+}
+
+///|
+/// Projects the grouped + aggregated output schema `GroupedSelectRow[P]` and
+/// returns a `RowQuery[GroupedSelectRow[P]]`, rejecting unaggregated `AggCol`s
+/// at compile time.
+#graft.monomorph
+pub fn[S, G : NamedTuple, P : NamedTuple] GroupedRowQuery::select(
+  self : GroupedRowQuery[S, G],
+  f : Fn[GroupedArgs[S, G], P],
+) -> RowQuery[GroupedSelectRow[P]] {
+  let proj = @tuple.call_tupled(f, grouped_args_for[S, G](self))
+  let buf = new_select_buf()
+  collect_select_items[P](proj, buf)
+  grouped_query_finish_select(self, buf, (None : GroupedSelectRow[P]?))
+}

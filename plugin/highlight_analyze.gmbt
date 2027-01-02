@@ -1,0 +1,630 @@
+///|
+fn analyze_select_dsl_lsp(
+  part : @elab.TextPart,
+  compiled_sql : String,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+  aliases : Map[String, AliasBinding],
+  param_tys : Map[String, @elab.Ty],
+  ret_cols : Array[(String, @elab.Ty)],
+) -> LspAnalysis {
+  let raw_body = part.text
+  let tokens : Array[@elab.SemanticToken] = []
+  let hovers : Array[@elab.HoverTip] = []
+  let param_spans : Map[String, @elab.Span] = Map([])
+  let col_spans : Map[String, @elab.Span] = Map([])
+  let col_ty_map : Map[String, @elab.Ty] = Map([])
+  for c in ret_cols {
+    col_ty_map[c.0] = c.1
+  }
+  let len = raw_body.length()
+  let mut i : Int32 = 0
+  let mut brace_depth : Int32 = 0
+  let mut paren_depth : Int32 = 0
+  let mut ctx : DslScanCtx = Normal
+  let mut prev_was_as = false
+  let mut last_table_name = ""
+  while i < len {
+    let cu = raw_body.code_unit_at(i).to_int()
+    if is_dsl_ws(cu) {
+      i += 1
+      continue
+    }
+    if (cu == 0x2d && i + 1 < len && raw_body.code_unit_at(i + 1).to_int() == 0x2d) ||
+      (cu == 0x2f && i + 1 < len && raw_body.code_unit_at(i + 1).to_int() == 0x2f) {
+      let start = i
+      i += 2
+      while i < len &&
+        raw_body.code_unit_at(i).to_int() != 0x0a &&
+        raw_body.code_unit_at(i).to_int() != 0x0d {
+        i += 1
+      }
+      tokens.push(mk_semtok(part.span_of(start, i), "comment"))
+      continue
+    }
+    if cu == 0x2f && i + 1 < len && raw_body.code_unit_at(i + 1).to_int() == 0x2a {
+      let start = i
+      i += 2
+      while i < len {
+        if i + 1 < len &&
+          raw_body.code_unit_at(i).to_int() == 0x2a &&
+          raw_body.code_unit_at(i + 1).to_int() == 0x2f {
+          i += 2
+          break
+        }
+        i += 1
+      }
+      tokens.push(mk_semtok(part.span_of(start, i), "comment"))
+      continue
+    }
+    if cu == 0x27 || cu == 0x22 {
+      let start = i
+      match skip_dsl_quoted(raw_body, i, cu) {
+        Ok(end_pos) => {
+          tokens.push(mk_semtok(part.span_of(start, end_pos), "string"))
+          i = end_pos
+          prev_was_as = false
+          continue
+        }
+        Err(_) => {
+          i += 1
+          continue
+        }
+      }
+    }
+    if cu == 0x3a &&
+      i + 1 < len &&
+      is_dsl_ident_start(raw_body.code_unit_at(i + 1).to_int()) {
+      let start = i
+      let (pname, end_pos) = read_dsl_ident_at(raw_body, i + 1)
+      let sp = part.span_of(start, end_pos)
+      tokens.push(mk_semtok(sp, "parameter"))
+      hovers.push(mk_hover(sp, format_param_hover(pname, param_tys.get(pname))))
+      if !param_spans.contains(pname) {
+        param_spans[pname] = sp
+      }
+      i = end_pos
+      prev_was_as = false
+      continue
+    }
+    if cu == 0x7b {
+      brace_depth += 1
+      i += 1
+      prev_was_as = false
+      continue
+    }
+    if cu == 0x7d {
+      if brace_depth > 0 {
+        brace_depth -= 1
+      }
+      if brace_depth == 0 {
+        ctx = Normal
+      }
+      i += 1
+      prev_was_as = false
+      continue
+    }
+    if cu == 0x28 {
+      paren_depth += 1
+      i += 1
+      prev_was_as = false
+      continue
+    }
+    if cu == 0x29 {
+      if paren_depth > 0 {
+        paren_depth -= 1
+      }
+      i += 1
+      prev_was_as = false
+      continue
+    }
+    if is_dsl_digit(cu) {
+      let start = i
+      while i < len && is_dsl_digit(raw_body.code_unit_at(i).to_int()) {
+        i += 1
+      }
+      if i + 1 < len &&
+        raw_body.code_unit_at(i).to_int() == 0x2e &&
+        is_dsl_digit(raw_body.code_unit_at(i + 1).to_int()) {
+        i += 1
+        while i < len && is_dsl_digit(raw_body.code_unit_at(i).to_int()) {
+          i += 1
+        }
+      }
+      tokens.push(mk_semtok(part.span_of(start, i), "number"))
+      prev_was_as = false
+      continue
+    }
+    if i + 1 < len {
+      let c2 = raw_body.code_unit_at(i + 1).to_int()
+      let is_two_op = (cu == 0x3d && c2 == 0x3d) ||
+        (cu == 0x21 && c2 == 0x3d) ||
+        (cu == 0x3c && c2 == 0x3d) ||
+        (cu == 0x3e && c2 == 0x3d) ||
+        (cu == 0x3c && c2 == 0x3e) ||
+        (cu == 0x26 && c2 == 0x26) ||
+        (cu == 0x7c && c2 == 0x7c)
+      if is_two_op {
+        tokens.push(mk_semtok(part.span_of(i, i + 2), "operator"))
+        i += 2
+        prev_was_as = false
+        continue
+      }
+    }
+    if cu == 0x3d ||
+      cu == 0x3c ||
+      cu == 0x3e ||
+      cu == 0x2b ||
+      cu == 0x2d ||
+      cu == 0x2a ||
+      cu == 0x2f ||
+      cu == 0x25 ||
+      cu == 0x21 {
+      tokens.push(mk_semtok(part.span_of(i, i + 1), "operator"))
+      i += 1
+      prev_was_as = false
+      continue
+    }
+    if is_dsl_ident_start(cu) {
+      let start = i
+      let (word, end_pos) = read_dsl_ident_at(raw_body, i)
+      let sp = part.span_of(start, end_pos)
+      let lower = lower_ascii_str(word)
+      let next_ws = skip_dsl_ws(raw_body, end_pos)
+      let followed_by_colon = end_pos < len &&
+        raw_body.code_unit_at(end_pos).to_int() == 0x3a &&
+        !(end_pos + 1 < len && raw_body.code_unit_at(end_pos + 1).to_int() == 0x3a)
+      let followed_by_dot_ident = end_pos + 1 < len &&
+        raw_body.code_unit_at(end_pos).to_int() == 0x2e &&
+        is_dsl_ident_start(raw_body.code_unit_at(end_pos + 1).to_int())
+      let followed_by_lparen = next_ws < len &&
+        raw_body.code_unit_at(next_ws).to_int() == 0x28
+
+      if followed_by_dot_ident {
+        let (col_name, col_end) = read_dsl_ident_at(raw_body, end_pos + 1)
+        let col_sp = part.span_of(end_pos + 1, col_end)
+        tokens.push(mk_semtok(sp, "variable"))
+        tokens.push(mk_semtok(col_sp, "property"))
+        if aliases.get(lower) is Some(binding) {
+          hovers.push(
+            mk_hover(sp, format_alias_hover(word, binding, tables, queries)),
+          )
+          if lookup_col_on_binding(
+            binding,
+            col_name,
+            tables~,
+            queries~,
+          ) is Some((tname, cty)) {
+            hovers.push(
+              mk_hover(
+                col_sp,
+                format_column_hover(
+                  col_name,
+                  cty,
+                  tname,
+                  nullable=binding.nullable,
+                ),
+              ),
+            )
+          }
+        }
+        i = col_end
+        prev_was_as = false
+        continue
+      }
+
+      if brace_depth == 0 &&
+        paren_depth == 0 &&
+        !followed_by_colon &&
+        is_dsl_clause_kw(lower) {
+        tokens.push(mk_semtok(sp, "keyword"))
+        hovers.push(mk_hover(sp, format_clause_hover(lower, compiled_sql)))
+        ctx = match lower {
+          "from"
+          | "join"
+          | "inner_join"
+          | "left_join"
+          | "right_join"
+          | "full_join"
+          | "cross_join" => ExpectTable
+          "select" => InSelect
+          _ => Normal
+        }
+        i = end_pos
+        prev_was_as = false
+        continue
+      }
+
+      match ctx {
+        ExpectTable => {
+          tokens.push(mk_semtok(sp, "type"))
+          last_table_name = word
+          if tables.get(lower) is Some(schema) {
+            hovers.push(mk_hover(sp, format_table_hover(word, schema)))
+          } else if queries.get(word) is Some(qmeta) {
+            hovers.push(
+              mk_hover(sp, format_const_query_hover(qmeta, tables, queries)),
+            )
+          }
+          ctx = AfterFromTable
+          i = end_pos
+          prev_was_as = false
+          continue
+        }
+        AfterFromTable =>
+          if lower == "as" {
+            tokens.push(mk_semtok(sp, "keyword"))
+            ctx = AfterFromAs
+            i = end_pos
+            prev_was_as = true
+            continue
+          } else if lower == "on" {
+            tokens.push(mk_semtok(sp, "keyword"))
+            ctx = Normal
+            i = end_pos
+            prev_was_as = false
+            continue
+          } else {
+            tokens.push(mk_semtok(sp, "variable"))
+            if aliases.get(lower) is Some(binding) {
+              hovers.push(
+                mk_hover(
+                  sp,
+                  format_alias_hover(word, binding, tables, queries),
+                ),
+              )
+            } else if !last_table_name.is_empty() {
+              hovers.push(
+                mk_hover(sp, "```sql\nalias \{word} → \{last_table_name}\n```"),
+              )
+            }
+            ctx = Normal
+            i = end_pos
+            prev_was_as = false
+            continue
+          }
+        AfterFromAs => {
+          tokens.push(mk_semtok(sp, "variable"))
+          if aliases.get(lower) is Some(binding) {
+            hovers.push(
+              mk_hover(sp, format_alias_hover(word, binding, tables, queries)),
+            )
+          } else if !last_table_name.is_empty() {
+            hovers.push(
+              mk_hover(sp, "```sql\nalias \{word} → \{last_table_name}\n```"),
+            )
+          }
+          ctx = Normal
+          i = end_pos
+          prev_was_as = false
+          continue
+        }
+        Normal | InSelect => ()
+      }
+
+      if ctx is InSelect && followed_by_colon {
+        tokens.push(mk_semtok(sp, "property"))
+        if col_ty_map.get(word) is Some(cty) {
+          hovers.push(mk_hover(sp, format_column_hover(word, cty, "")))
+          if !col_spans.contains(word) {
+            col_spans[word] = sp
+          }
+        }
+        i = end_pos
+        prev_was_as = false
+        continue
+      }
+
+      if is_dsl_expr_kw(lower) {
+        tokens.push(mk_semtok(sp, "keyword"))
+        prev_was_as = lower == "as"
+        i = end_pos
+        continue
+      }
+
+      if followed_by_lparen {
+        tokens.push(mk_semtok(sp, "function"))
+        i = end_pos
+        prev_was_as = false
+        continue
+      }
+
+      if prev_was_as {
+        tokens.push(mk_semtok(sp, "property"))
+        if col_ty_map.get(word) is Some(cty) {
+          hovers.push(mk_hover(sp, format_column_hover(word, cty, "")))
+          if !col_spans.contains(word) {
+            col_spans[word] = sp
+          }
+        }
+        i = end_pos
+        prev_was_as = false
+        continue
+      }
+
+      if lookup_unqualified_col(
+        aliases,
+        word,
+        [],
+        None,
+        tables~,
+        queries~,
+      ) is Some((tname, cty, is_null)) {
+        tokens.push(mk_semtok(sp, "property"))
+        hovers.push(
+          mk_hover(sp, format_column_hover(word, cty, tname, nullable=is_null)),
+        )
+        if col_ty_map.contains(word) && !col_spans.contains(word) {
+          col_spans[word] = sp
+        }
+      } else if aliases.get(lower) is Some(binding) {
+        tokens.push(mk_semtok(sp, "variable"))
+        hovers.push(
+          mk_hover(sp, format_alias_hover(word, binding, tables, queries)),
+        )
+      } else if col_ty_map.get(word) is Some(cty) {
+        tokens.push(mk_semtok(sp, "property"))
+        hovers.push(mk_hover(sp, format_column_hover(word, cty, "")))
+        if !col_spans.contains(word) {
+          col_spans[word] = sp
+        }
+      } else {
+        tokens.push(mk_semtok(sp, "property"))
+      }
+      i = end_pos
+      prev_was_as = false
+      continue
+    }
+    i += 1
+  }
+  { tokens, hovers, param_spans, col_spans, }
+}
+
+///|
+priv enum SqlPartCtx {
+  Normal
+  ExpectTable
+  AfterTable
+  AfterTableAs
+  AfterExprAs
+}
+
+///|
+fn analyze_sql_parts_lsp(
+  parts : Array[@elab.TextPart],
+  tables : Map[String, TableSchema],
+  aliases : Map[String, AliasBinding],
+  param_tys : Map[String, @elab.Ty],
+  expected_fields : Array[@elab.FieldView],
+  expected_ty : String?,
+  ret_cols : Array[(String, @elab.Ty)],
+  queries~ : Map[String, ConstQueryInfo] = Map([]),
+) -> LspAnalysis {
+  let tokens : Array[@elab.SemanticToken] = []
+  let hovers : Array[@elab.HoverTip] = []
+  let param_spans : Map[String, @elab.Span] = Map([])
+  let col_spans : Map[String, @elab.Span] = Map([])
+  let col_ty_map : Map[String, @elab.Ty] = Map([])
+  for c in ret_cols {
+    col_ty_map[c.0] = c.1
+  }
+  let mut ctx : SqlPartCtx = Normal
+  let mut last_table = ""
+  for part in parts {
+    let toks = lex_sql_plugin_tokens(part.text)
+    let n = toks.length()
+    let mut ti : Int32 = 0
+    while ti < n {
+      let tok = toks[ti]
+      let sp = part.span_of(tok.start, tok.end)
+      match tok.kind {
+        Comment => {
+          tokens.push(mk_semtok(sp, "comment"))
+          ti += 1
+        }
+        Str => {
+          tokens.push(mk_semtok(sp, "string"))
+          ctx = Normal
+          ti += 1
+        }
+        NamedParam(pname) => {
+          tokens.push(mk_semtok(sp, "parameter"))
+          hovers.push(
+            mk_hover(sp, format_param_hover(pname, param_tys.get(pname))),
+          )
+          if !param_spans.contains(pname) {
+            param_spans[pname] = sp
+          }
+          ctx = Normal
+          ti += 1
+        }
+        Placeholder => {
+          tokens.push(mk_semtok(sp, "parameter"))
+          ctx = Normal
+          ti += 1
+        }
+        Num => {
+          tokens.push(mk_semtok(sp, "number"))
+          ctx = Normal
+          ti += 1
+        }
+        ColonHole => {
+          ctx = Normal
+          ti += 1
+        }
+        Punct(p) => {
+          match p {
+            "<>"
+            | "!="
+            | "<="
+            | ">="
+            | "||"
+            | "="
+            | "<"
+            | ">"
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "%" => {
+              tokens.push(mk_semtok(sp, "operator"))
+              ctx = Normal
+            }
+            "," | "(" | ")" | ";" => ctx = Normal
+            _ => ()
+          }
+          ti += 1
+        }
+        Ident(word) | QuotedIdent(word) => {
+          let is_quoted = tok.kind is QuotedIdent(_)
+          let end_pos = tok.end
+          let upper = upper_ascii_str(word)
+          let lower = lower_ascii_str(word)
+          let ni1 = next_non_comment_idx(toks, ti + 1)
+          let followed_by_dot_ident = ti + 2 < n &&
+            toks[ti + 1].kind is Punct(".") &&
+            toks[ti + 1].start == end_pos &&
+            toks[ti + 2].start == toks[ti + 1].end &&
+            toks[ti + 2].kind.ident_name() is Some(_)
+          let followed_by_lparen = ni1 < n && toks[ni1].kind is Punct("(")
+
+          if followed_by_dot_ident {
+            let col_tok = toks[ti + 2]
+            let col_sp = part.span_of(col_tok.start, col_tok.end)
+            let col_name = match col_tok.kind {
+              Ident(c) | QuotedIdent(c) => c
+              _ => ""
+            }
+            tokens.push(mk_semtok(sp, "variable"))
+            tokens.push(mk_semtok(col_sp, "property"))
+            if aliases.get(lower) is Some(binding) {
+              hovers.push(
+                mk_hover(
+                  sp,
+                  format_alias_hover(word, binding, tables, queries),
+                ),
+              )
+              if lookup_col_on_binding(
+                binding,
+                col_name,
+                tables~,
+                queries~,
+              ) is Some((tname, cty)) {
+                hovers.push(
+                  mk_hover(
+                    col_sp,
+                    format_column_hover(
+                      col_name,
+                      cty,
+                      tname,
+                      nullable=binding.nullable,
+                    ),
+                  ),
+                )
+              }
+            }
+            ctx = Normal
+            ti += 3
+            continue
+          }
+
+          if !is_quoted && is_sql_kw(upper) {
+            tokens.push(mk_semtok(sp, "keyword"))
+            ctx = match upper {
+              "FROM" | "JOIN" | "INTO" | "UPDATE" => ExpectTable
+              "AS" if ctx is AfterTable => AfterTableAs
+              "AS" => AfterExprAs
+              _ => Normal
+            }
+            ti += 1
+            continue
+          }
+
+          if ctx is ExpectTable {
+            tokens.push(mk_semtok(sp, "type"))
+            last_table = word
+            if tables.get(lower) is Some(schema) {
+              hovers.push(mk_hover(sp, format_table_hover(word, schema)))
+            }
+            ctx = AfterTable
+            ti += 1
+            continue
+          }
+
+          if ctx is AfterTable || ctx is AfterTableAs {
+            tokens.push(mk_semtok(sp, "variable"))
+            if aliases.get(lower) is Some(binding) {
+              hovers.push(
+                mk_hover(
+                  sp,
+                  format_alias_hover(word, binding, tables, queries),
+                ),
+              )
+            } else if !last_table.is_empty() {
+              hovers.push(
+                mk_hover(sp, "```sql\nalias \{word} → \{last_table}\n```"),
+              )
+            }
+            ctx = Normal
+            ti += 1
+            continue
+          }
+
+          if followed_by_lparen {
+            tokens.push(mk_semtok(sp, "function"))
+            ti += 1
+            continue
+          }
+
+          if ctx is AfterExprAs {
+            tokens.push(mk_semtok(sp, "property"))
+            if col_ty_map.get(word) is Some(cty) {
+              hovers.push(mk_hover(sp, format_column_hover(word, cty, "")))
+              if !col_spans.contains(word) {
+                col_spans[word] = sp
+              }
+            }
+            ctx = Normal
+            ti += 1
+            continue
+          }
+
+          if lookup_unqualified_col(
+            aliases,
+            word,
+            expected_fields,
+            expected_ty,
+            tables~,
+            queries~,
+          ) is Some((owner, cty, is_null)) {
+            tokens.push(mk_semtok(sp, "property"))
+            hovers.push(
+              mk_hover(
+                sp,
+                format_column_hover(word, cty, owner, nullable=is_null),
+              ),
+            )
+            if col_ty_map.contains(word) && !col_spans.contains(word) {
+              col_spans[word] = sp
+            }
+          } else if aliases.get(lower) is Some(binding) {
+            tokens.push(mk_semtok(sp, "variable"))
+            hovers.push(
+              mk_hover(sp, format_alias_hover(word, binding, tables, queries)),
+            )
+          } else if col_ty_map.get(word) is Some(cty) {
+            tokens.push(mk_semtok(sp, "property"))
+            hovers.push(mk_hover(sp, format_column_hover(word, cty, "")))
+            if !col_spans.contains(word) {
+              col_spans[word] = sp
+            }
+          } else {
+            tokens.push(mk_semtok(sp, "property"))
+          }
+          ti += 1
+        }
+      }
+    }
+  }
+  { tokens, hovers, param_spans, col_spans, }
+}

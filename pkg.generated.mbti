@@ -1,0 +1,177 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/sylquel"
+
+import {
+  "graft-contrib/sylquel/ast",
+  "graft-contrib/sylquel/dsl",
+  "graft-contrib/sylquel/dynamic",
+  "graft-contrib/sylquel/exec",
+}
+
+// Values
+pub fn[T, K : @dsl.Filterable] avg(@dsl.Expr[T, K]) -> @dsl.Expr[Double, @dsl.Agg]
+
+pub fn[T, K : @dsl.Filterable] avg_opt(@dsl.Expr[T, K]) -> @dsl.Expr[Double?, @dsl.Agg]
+
+pub fn[T, K : @dsl.Filterable] count(@dsl.Expr[T, K]) -> @dsl.Expr[Int64, @dsl.Agg]
+
+pub fn count_all() -> @dsl.Expr[Int64, @dsl.Agg]
+
+pub fn[T, K : @dsl.Filterable] count_distinct(@dsl.Expr[T, K]) -> @dsl.Expr[Int64, @dsl.Agg]
+
+pub fn[T : @exec.FromCursor] cursor_decode(&@exec.RowCursor, Int32) -> T raise @exec.DecodeError
+
+pub fn[R, Pk : @exec.ToSql] delete_by_id(@exec.TableMeta[R, Pk], Pk, @exec.Session) -> UInt64 raise @exec.ExecError
+
+pub fn[R, Pk : @exec.ToSql] delete_by_pk(&@exec.Executor, @exec.TableMeta[R, Pk], Pk) -> UInt64 raise @exec.ExecError
+
+pub fn delete_from(String) -> @dsl.DeleteQuery
+
+pub fn exec_delete(@dsl.DeleteQuery, @exec.Session) -> UInt64 raise @exec.ExecError
+
+pub fn exec_insert(@dsl.InsertQuery, @exec.Session) -> UInt64 raise @exec.ExecError
+
+pub fn exec_update(@dsl.UpdateQuery, @exec.Session) -> UInt64 raise @exec.ExecError
+
+pub fn execute(&@exec.Executor, @ast.Statement) -> UInt64 raise @exec.ExecError
+
+pub fn[R] fetch_all(&@exec.Executor, @exec.Query[R]) -> Array[R] raise @exec.ExecError
+
+pub fn[R] fetch_one(&@exec.Executor, @exec.Query[R]) -> R raise @exec.ExecError
+
+pub fn[R] fetch_opt(&@exec.Executor, @exec.Query[R]) -> R? raise @exec.ExecError
+
+pub fn[R, Pk : @exec.ToSql] find_by_id(@exec.TableMeta[R, Pk], Pk, @exec.Session) -> R? raise @exec.ExecError
+
+pub fn[R, Pk : @exec.ToSql] find_by_pk(&@exec.Executor, @exec.TableMeta[R, Pk], Pk) -> R? raise @exec.ExecError
+
+pub fn insert_into(String) -> @dsl.InsertQuery
+
+pub fn[T : @exec.ToSql] lit(T) -> @dsl.Expr[T, @dsl.Scalar]
+
+pub fn[T, K : @dsl.Filterable] max(@dsl.Expr[T, K]) -> @dsl.Expr[T, @dsl.Agg]
+
+pub fn[T, K : @dsl.Filterable] max_opt(@dsl.Expr[T, K]) -> @dsl.Expr[T?, @dsl.Agg]
+
+pub fn[T, K : @dsl.Filterable] min(@dsl.Expr[T, K]) -> @dsl.Expr[T, @dsl.Agg]
+
+pub fn[T, K : @dsl.Filterable] min_opt(@dsl.Expr[T, K]) -> @dsl.Expr[T?, @dsl.Agg]
+
+pub fn[T] over(@dsl.Expr[T, @dsl.Agg], partition_by? : Array[@ast.SqlExpr], order_by? : Array[@ast.OrderItem]) -> @dsl.Expr[T, @dsl.Win]
+
+pub fn parse_expr(String) -> @ast.SqlExpr raise @ast.SqlParseError
+
+pub fn parse_select(String) -> @ast.SelectStmt raise @ast.SqlParseError
+
+pub fn parse_statement(String) -> @ast.Statement raise @ast.SqlParseError
+
+pub fn render_expr(@ast.SqlExpr, @ast.Dialect) -> @ast.RenderedSql
+
+pub fn render_select(@ast.SelectStmt, @ast.Dialect) -> @ast.RenderedSql
+
+pub fn render_statement(@ast.Statement, @ast.Dialect) -> @ast.RenderedSql
+
+pub fn[R] run_one(@exec.Query[R], @exec.Session) -> R raise @exec.ExecError
+
+pub fn[R] run_opt(@exec.Query[R], @exec.Session) -> R? raise @exec.ExecError
+
+pub fn[R] run_query(@exec.Query[R], @exec.Session) -> Array[R] raise @exec.ExecError
+
+pub fn[T] scalar_subquery(@dsl.Subquery[T, @dsl.One]) -> @dsl.Expr[T, @dsl.Scalar]
+
+pub fn[T, K : @dsl.Filterable] sum(@dsl.Expr[T, K]) -> @dsl.Expr[T, @dsl.Agg]
+
+pub fn[T, K : @dsl.Filterable] sum_opt(@dsl.Expr[T, K]) -> @dsl.Expr[T?, @dsl.Agg]
+
+pub fn update_table(String) -> @dsl.UpdateQuery
+
+pub fn verify_select(@ast.SelectStmt) -> Unit raise @ast.SqlSemanticError
+
+pub fn verify_statement(@ast.Statement) -> Unit raise @ast.SqlSemanticError
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+pub using @dsl {type Agg}
+
+pub using @dsl {type Col}
+
+pub using @dsl {type Combined}
+
+pub using @exec {type DecodeError}
+
+pub using @dynamic {type DeleteBuilder}
+
+pub using @dsl {type DeleteQuery}
+
+pub using @ast {type Dialect}
+
+pub using @exec {type ExecError}
+
+pub using @dsl {type Expr}
+
+pub using @dynamic {type InsertBuilder}
+
+pub using @dsl {type InsertQuery}
+
+pub using @dsl {type Many}
+
+pub using @exec {type MockExecutor}
+
+pub using @dsl {type One}
+
+pub using @exec {type Query}
+
+pub using @ast {type RenderedSql}
+
+pub using @exec {type Row}
+
+pub using @dsl {type Scalar}
+
+pub using @dynamic {type SelectBuilder}
+
+pub using @exec {type Session}
+
+pub using @ast {type SqlExpr}
+
+pub using @ast {type SqlParseError}
+
+pub using @ast {type SqlSemanticError}
+
+pub using @ast {type SqlValue}
+
+pub using @ast {type Statement}
+
+pub using @dsl {type Subquery}
+
+pub using @exec {type TableMeta}
+
+pub using @dsl {type TypedCol}
+
+pub using @dynamic {type UpdateBuilder}
+
+pub using @dsl {type UpdateQuery}
+
+pub using @dsl {type Win}
+
+pub using @exec {trait Executor}
+
+pub using @dsl {trait Filterable}
+
+pub using @exec {trait FromCursor}
+
+pub using @exec {trait FromRow}
+
+pub using @exec {trait FromSql}
+
+pub using @dsl {trait HavingAllowed}
+
+pub using @exec {trait RowCursor}
+
+pub using @dsl {trait SqlKind}
+
+pub using @exec {trait ToSql}
+
+// Traits

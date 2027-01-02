@@ -1,0 +1,222 @@
+///|
+/// Fluent expression node for dynamic SQL construction.
+struct DynExpr {
+  inner : @ast.SqlExpr
+}
+
+///|
+/// Wraps a raw `@ast.SqlExpr` into a `DynExpr`.
+pub fn DynExpr::from_ast(expr : @ast.SqlExpr) -> DynExpr {
+  { inner: expr, }
+}
+
+///|
+/// Extracts the underlying `@ast.SqlExpr`.
+pub fn DynExpr::to_ast(self : DynExpr) -> @ast.SqlExpr {
+  self.inner
+}
+
+///|
+/// Unqualified column reference.
+pub fn col(name : String) -> DynExpr {
+  { inner: .Column(table=None, name~), }
+}
+
+///|
+/// Table-qualified column reference (`table.name`).
+pub fn table_col(table : String, name : String) -> DynExpr {
+  { inner: .Column(table=Some(table), name~), }
+}
+
+///|
+/// Typed bind parameter.
+pub fn[T : @exec.ToSql] val(v : T) -> DynExpr {
+  { inner: .Param(v.to_sql()), }
+}
+
+///|
+/// SQL `NULL` literal.
+pub fn null_val() -> DynExpr {
+  { inner: .Literal(Null), }
+}
+
+///|
+/// Unqualified wildcard `*`.
+pub fn star() -> DynExpr {
+  { inner: .Star(table=None), }
+}
+
+///|
+/// Table-qualified wildcard `table.*`.
+pub fn table_star(table : String) -> DynExpr {
+  { inner: .Star(table=Some(table)), }
+}
+
+///|
+/// Parses a SQL expression fragment using `sylquel/ast::parse_expr`.
+pub fn raw_expr(sql : String) -> DynExpr raise @ast.SqlParseError {
+  { inner: @ast.parse_expr(sql), }
+}
+
+///|
+/// `COUNT(*)`.
+pub fn count_all() -> DynExpr {
+  { inner: .Func(name="COUNT", args=[Star(table=None)], distinct=false), }
+}
+
+///|
+/// `COUNT(DISTINCT expr)`.
+pub fn count_distinct(expr : DynExpr) -> DynExpr {
+  { inner: .Func(name="COUNT", args=[expr.inner], distinct=true), }
+}
+
+///|
+const DynAggOps = @gen.dyn_agg_ops! {
+  count:COUNT,
+  sum:SUM,
+  avg:AVG,
+  min:MIN,
+  max:MAX,
+}
+
+///|
+/// Generic SQL function call.
+pub fn func(
+  name : String,
+  args : Array[DynExpr],
+  distinct~ : Bool = false,
+) -> DynExpr {
+  { inner: .Func(name~, args=args.map(a => a.inner), distinct~), }
+}
+
+///|
+/// `CAST(expr AS type_name)`.
+pub fn cast(expr : DynExpr, type_name : String) -> DynExpr {
+  { inner: .Cast(expr.inner, type_name), }
+}
+
+///|
+/// `CASE WHEN ... THEN ... [ELSE ...] END`.
+pub fn case_when(
+  branches : Array[(DynExpr, DynExpr)],
+  else_? : DynExpr,
+) -> DynExpr {
+  let mapped = branches.map(b => (b.0.inner, b.1.inner))
+  let else_ast = else_.map(e => e.inner)
+  { inner: .Case(operand=None, branches=mapped, else_=else_ast), }
+}
+
+///|
+/// `EXISTS (subquery)`.
+pub fn exists(sub : @ast.SelectStmt, negated~ : Bool = false) -> DynExpr {
+  { inner: .Exists(sub, negated~), }
+}
+
+///|
+/// Scalar subquery expression `(subquery)`.
+pub fn subquery(sub : @ast.SelectStmt) -> DynExpr {
+  { inner: .Subquery(sub), }
+}
+
+///|
+const DynBinOps = @gen.dyn_bin_ops! {
+  eq:Eq,
+  ne:Ne,
+  lt:Lt,
+  le:Le,
+  gt:Gt,
+  ge:Ge,
+  and_:And,
+  or_:Or,
+  add:Add,
+  sub:Sub,
+  mul:Mul,
+  div:Div,
+}
+
+///|
+pub fn DynExpr::not_(self : DynExpr) -> DynExpr {
+  { inner: .Unary(Not, self.inner), }
+}
+
+///|
+pub fn DynExpr::is_null(self : DynExpr) -> DynExpr {
+  { inner: .IsNull(self.inner, negated=false), }
+}
+
+///|
+pub fn DynExpr::is_not_null(self : DynExpr) -> DynExpr {
+  { inner: .IsNull(self.inner, negated=true), }
+}
+
+///|
+pub fn DynExpr::in_list(
+  self : DynExpr,
+  items : Array[DynExpr],
+  negated~ : Bool = false,
+) -> DynExpr {
+  { inner: .InList(self.inner, items.map(x => x.inner), negated~), }
+}
+
+///|
+pub fn DynExpr::between(
+  self : DynExpr,
+  low : DynExpr,
+  high : DynExpr,
+  negated~ : Bool = false,
+) -> DynExpr {
+  { inner: .Between(self.inner, low.inner, high.inner, negated~), }
+}
+
+///|
+pub fn DynExpr::like(
+  self : DynExpr,
+  pattern : DynExpr,
+  negated~ : Bool = false,
+) -> DynExpr {
+  { inner: .Like(self.inner, pattern.inner, negated~, case_insensitive=false), }
+}
+
+///|
+pub fn DynExpr::ilike(
+  self : DynExpr,
+  pattern : DynExpr,
+  negated~ : Bool = false,
+) -> DynExpr {
+  { inner: .Like(self.inner, pattern.inner, negated~, case_insensitive=true), }
+}
+
+///|
+pub fn DynExpr::as_(self : DynExpr, alias_ : String) -> @ast.SelectItem {
+  @ast.SelectItem::new(self.inner, alias_~)
+}
+
+///|
+pub fn DynExpr::to_item(self : DynExpr) -> @ast.SelectItem {
+  @ast.SelectItem::new(self.inner)
+}
+
+///|
+pub fn DynExpr::asc(self : DynExpr) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.inner, dir=Asc)
+}
+
+///|
+pub fn DynExpr::desc(self : DynExpr) -> @ast.OrderItem {
+  @ast.OrderItem::new(self.inner, dir=Desc)
+}
+
+///|
+pub fn DynExpr::over(
+  self : DynExpr,
+  partition_by~ : Array[DynExpr] = [],
+  order_by~ : Array[@ast.OrderItem] = [],
+) -> DynExpr {
+  {
+    inner: .Window(
+      func=self.inner,
+      partition_by=partition_by.map(p => p.inner),
+      order_by~,
+    ),
+  }
+}

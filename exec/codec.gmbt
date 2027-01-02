@@ -1,0 +1,123 @@
+///|
+/// Converts a MoonBit value into a typed SQL bind parameter.
+pub(open) trait ToSql {
+  fn to_sql(Self) -> @ast.SqlValue
+}
+
+///|
+/// Decodes a single SQL column value into a MoonBit type.
+pub(open) trait FromSql {
+  fn from_sql(@ast.SqlValue, column~ : String) -> Self raise DecodeError
+}
+
+///|
+pub impl ToSql for @ast.SqlValue with fn to_sql(self) {
+  self
+}
+
+///|
+pub impl FromSql for @ast.SqlValue with fn from_sql(v, column~) {
+  ignore(column)
+  v
+}
+
+///|
+const ScalarToSqlImpls = @gen.sql_to_sql_scalars! {
+  Bool:Bool,
+  Int32:Int32,
+  Int64:Int64,
+  UInt64:UInt64,
+  Double:Float64,
+  String:Text,
+  Bytes:Bytes,
+}
+
+///|
+fn[T] fail_from_sql(
+  v : @ast.SqlValue,
+  column : String,
+  expected : String,
+) -> T raise DecodeError {
+  match v {
+    Null => raise UnexpectedNull(column~, expected~)
+    other => raise TypeMismatch(column~, expected~, actual=other.type_name())
+  }
+}
+
+///|
+pub impl FromSql for Bool with fn from_sql(v, column~) {
+  match v {
+    Bool(b) => b
+    other => fail_from_sql(other, column, "Bool")
+  }
+}
+
+///|
+pub impl FromSql for Int32 with fn from_sql(v, column~) {
+  match v {
+    Int32(n) => n
+    Int64(n) => n.to_int()
+    other => fail_from_sql(other, column, "Int32")
+  }
+}
+
+///|
+pub impl FromSql for Int64 with fn from_sql(v, column~) {
+  match v {
+    Int64(n) => n
+    Int32(n) => n.to_int64()
+    other => fail_from_sql(other, column, "Int64")
+  }
+}
+
+///|
+pub impl FromSql for UInt64 with fn from_sql(v, column~) {
+  match v {
+    UInt64(n) => n
+    Int64(n) => n.reinterpret_as_uint64()
+    Int32(n) => n.to_int64().reinterpret_as_uint64()
+    other => fail_from_sql(other, column, "UInt64")
+  }
+}
+
+///|
+pub impl FromSql for Double with fn from_sql(v, column~) {
+  match v {
+    Float64(d) => d
+    Int32(n) => n.to_double()
+    Int64(n) => n.to_double()
+    other => fail_from_sql(other, column, "Double")
+  }
+}
+
+///|
+pub impl FromSql for String with fn from_sql(v, column~) {
+  match v {
+    Text(s) => s
+    other => fail_from_sql(other, column, "String")
+  }
+}
+
+///|
+pub impl FromSql for Bytes with fn from_sql(v, column~) {
+  match v {
+    Bytes(bs) => bs
+    other => fail_from_sql(other, column, "Bytes")
+  }
+}
+
+///|
+pub impl[T : ToSql] ToSql for T? with fn to_sql(self) {
+  match self {
+    Some(v) => v.to_sql()
+    None => Null
+  }
+}
+
+///|
+pub impl[T : FromSql] FromSql for T? with fn from_sql(v, column~) {
+  match v {
+    Null => None
+    other => Some(T::from_sql(other, column~))
+  }
+}

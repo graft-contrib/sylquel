@@ -1,0 +1,1848 @@
+///|
+/// `#graft.ide_elab` implementation for Sylquel:
+///   - `sql`, `pg`, `sqlite`, `mysql` (strict `@ast.parse_statement` + tolerant lexer/alias scan in `ide_context.gmbt`)
+///   - `select` (parsed via `parse_select_dsl_tolerant`)
+///   - `table`, `from_row` (struct attribute hover & completion)
+///
+/// Shares `QueryView` and pure SQL domain parsers with `decl_elab` / `term_elab`.
+
+///|
+fn format_table_cols_doc(schema : TableSchema) -> String {
+  schema.cols.map(fn(c) { "\{c.0}: \{format_ty_display(c.1)}" }).join(", ")
+}
+
+///|
+fn find_const_query_cols(
+  info : ConstQueryInfo,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+) -> Array[(String, @elab.Ty)] {
+  match expand_const_item_to_sql(info, queries, [info.name], 0) {
+    Ok(sql_text) => {
+      let stmt = @ast.parse_statement(sql_text) catch {
+        _ => return []
+      }
+      match stmt {
+        Select(sel) => infer_select_cols(sel, tables, Map([])).unwrap_or([])
+        _ => []
+      }
+    }
+    Err(_) => []
+  }
+}
+
+///|
+fn format_alias_cols_summary(
+  binding : AliasBinding,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+) -> Array[(String, @elab.Ty)] {
+  if binding.schema is Some(schema) {
+    return schema.cols.map(
+      fn(c) { (c.0, if binding.nullable { lift_opt_ty(c.1) } else { c.1 }) },
+    )
+  }
+  if binding.subquery_meta is Some(qmeta) {
+    let cols = find_const_query_cols(qmeta, tables, queries)
+    return cols.map(
+      fn(c) { (c.0, if binding.nullable { lift_opt_ty(c.1) } else { c.1 }) },
+    )
+  }
+  []
+}
+
+///|
+fn find_const_query_by_pkg_name(
+  queries : Map[String, ConstQueryInfo],
+  explicit_pkg : String,
+  qname : String,
+) -> ConstQueryInfo? {
+  if explicit_pkg.is_empty() {
+    return queries.get(qname)
+  }
+  if queries.get(qname) is Some(qmeta) {
+    if qmeta.pkg_alias == Some(explicit_pkg) || qmeta.pkg == explicit_pkg {
+      return Some(qmeta)
+    }
+  }
+  for _, qmeta in queries {
+    if qmeta.name == qname &&
+      (qmeta.pkg_alias == Some(explicit_pkg) || qmeta.pkg == explicit_pkg) {
+      return Some(qmeta)
+    }
+  }
+  None
+}
+
+///|
+fn span_dedup_key(sp : @elab.Span) -> String {
+  match sp.origin {
+    Empty => "e:\{sp.start}:\{sp.end}"
+    File(fid) => "f\{fid}:\{sp.start}:\{sp.end}"
+    VirtualPart(site_id~, part_idx~) =>
+      "v\{site_id}:\{part_idx}:\{sp.start}:\{sp.end}"
+  }
+}
+
+///|
+fn collect_query_symbol_refs(
+  parts : Array[@elab.TextPart],
+  args : Array[String],
+  is_select_dsl : Bool,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+  aliases : Map[String, AliasBinding],
+) -> Array[@elab.SymbolRef] {
+  let out : Array[@elab.SymbolRef] = []
+  let seen : Map[String, Bool] = Map([])
+  fn push_unique(r : @elab.SymbolRef) -> Unit {
+    let key = "\{span_dedup_key(r.span)}:\{r.target_item}:\{r.target_member}"
+    if !seen.contains(key) {
+      seen[key] = true
+      out.push(r)
+    }
+  }
+  // Subquery references in host splice positions
+  for raw_arg in args {
+    let trimmed = raw_arg.trim().to_owned()
+    if trimmed.is_empty() {
+      continue
+    }
+    let (explicit_pkg, qname) = if trimmed.has_prefix("@") {
+      match find_char_pos(trimmed, 0x2e) {
+        Some(dot_pos) =>
+          (
+            trimmed.clamped_view(start=1, end=dot_pos).to_owned(),
+            trimmed.clamped_view(
+              start=dot_pos + 1,
+              end=trimmed.length(),
+            ).to_owned(),
+          )
+        None => ("", trimmed)
+      }
+    } else {
+      ("", trimmed)
+    }
+    if find_const_query_by_pkg_name(queries, explicit_pkg, qname) is Some(
+      qmeta
+    ) {
+      let qpkg = if !qmeta.target_pkg().is_empty() {
+        qmeta.target_pkg()
+      } else {
+        explicit_pkg
+      }
+      push_unique(
+        mk_symref(
+          @elab.Span::empty(),
+          qmeta.name,
+          target_pkg=qpkg,
+          kind="const",
+        ),
+      )
+    }
+  }
+  let mut expect_tbl = false
+  let mut after_tbl_alias = false
+  let mut in_from_list = false
+  let mut after_expr_as = false
+  for tp in parts {
+    let part = tp.text
+    if !is_select_dsl {
+      let toks = lex_sql_plugin_tokens(part)
+      let n = toks.length()
+      let mut ti : Int32 = 0
+      while ti < n {
+        let tok = toks[ti]
+        let sp = tp.span_of(tok.start, tok.end)
+        match tok.kind {
+          Comment | Placeholder => ti += 1
+          Str | Num | NamedParam(_) | ColonHole => {
+            after_tbl_alias = false
+            after_expr_as = false
+            ti += 1
+          }
+          Punct(p) => {
+            if p == "," {
+              if in_from_list {
+                expect_tbl = true
+              }
+              after_tbl_alias = false
+              after_expr_as = false
+            } else if p == ";" {
+              expect_tbl = false
+              after_tbl_alias = false
+              in_from_list = false
+              after_expr_as = false
+            } else if p == ")" {
+              expect_tbl = false
+              after_tbl_alias = false
+              after_expr_as = false
+            }
+            ti += 1
+          }
+          Ident(word) | QuotedIdent(word) => {
+            let is_quoted = tok.kind is QuotedIdent(_)
+            let end_pos = tok.end
+            let lower = lower_ascii_str(word)
+            let upper = upper_ascii_str(word)
+            let ni1 = next_non_comment_idx(toks, ti + 1)
+            let followed_by_dot_ident = ti + 2 < n &&
+              toks[ti + 1].kind is Punct(".") &&
+              toks[ti + 1].start == end_pos &&
+              toks[ti + 2].start == toks[ti + 1].end &&
+              toks[ti + 2].kind.ident_name() is Some(_)
+            let followed_by_lparen = ni1 < n && toks[ni1].kind is Punct("(")
+            if followed_by_dot_ident {
+              let col_tok = toks[ti + 2]
+              let col_sp = tp.span_of(col_tok.start, col_tok.end)
+              let col_name = match col_tok.kind {
+                Ident(c) | QuotedIdent(c) => c
+                _ => ""
+              }
+              if aliases.get(lower) is Some(binding) {
+                if binding.schema is Some(schema) {
+                  let tpkg = schema.target_pkg()
+                  push_unique(
+                    mk_symref(
+                      sp,
+                      schema.struct_name,
+                      target_pkg=tpkg,
+                      kind="type",
+                    ),
+                  )
+                  if schema_has_col(schema, col_name) {
+                    push_unique(
+                      mk_symref(
+                        col_sp,
+                        schema.struct_name,
+                        target_pkg=tpkg,
+                        target_member=col_name,
+                        kind="field",
+                      ),
+                    )
+                  }
+                } else if binding.subquery_meta is Some(qmeta) {
+                  let qpkg = qmeta.target_pkg()
+                  push_unique(
+                    mk_symref(sp, qmeta.name, target_pkg=qpkg, kind="const"),
+                  )
+                  push_unique(
+                    mk_symref(
+                      col_sp,
+                      qmeta.name,
+                      target_pkg=qpkg,
+                      kind="const",
+                    ),
+                  )
+                }
+              }
+              expect_tbl = false
+              after_tbl_alias = false
+              after_expr_as = false
+              ti += 3
+              continue
+            }
+            if !is_quoted && is_sql_kw(upper) {
+              if upper == "FROM" {
+                expect_tbl = true
+                after_tbl_alias = false
+                in_from_list = true
+              } else if upper == "JOIN" ||
+                upper == "INTO" ||
+                upper == "UPDATE" {
+                expect_tbl = true
+                after_tbl_alias = false
+                in_from_list = false
+              } else if upper == "AS" {
+                after_expr_as = !expect_tbl
+                after_tbl_alias = false
+              } else if upper != "LEFT" &&
+                upper != "RIGHT" &&
+                upper != "FULL" &&
+                upper != "INNER" &&
+                upper != "CROSS" &&
+                upper != "OUTER" {
+                expect_tbl = false
+                after_tbl_alias = false
+                after_expr_as = false
+                if upper == "WHERE" ||
+                  upper == "GROUP" ||
+                  upper == "HAVING" ||
+                  upper == "ORDER" ||
+                  upper == "LIMIT" ||
+                  upper == "OFFSET" ||
+                  upper == "UNION" ||
+                  upper == "INTERSECT" ||
+                  upper == "EXCEPT" ||
+                  upper == "SET" ||
+                  upper == "VALUES" ||
+                  upper == "RETURNING" ||
+                  upper == "SELECT" {
+                  in_from_list = false
+                }
+              }
+              ti += 1
+              continue
+            }
+            if !followed_by_lparen && !after_expr_as {
+              if expect_tbl {
+                if tables.get(lower) is Some(schema) {
+                  push_unique(
+                    mk_symref(
+                      sp,
+                      schema.struct_name,
+                      target_pkg=schema.target_pkg(),
+                      kind="type",
+                    ),
+                  )
+                } else if queries.get(word) is Some(qmeta) {
+                  push_unique(
+                    mk_symref(
+                      sp,
+                      qmeta.name,
+                      target_pkg=qmeta.target_pkg(),
+                      kind="const",
+                    ),
+                  )
+                }
+                expect_tbl = false
+                after_tbl_alias = true
+              } else if after_tbl_alias {
+                after_tbl_alias = false
+              } else if lookup_unqualified_schema_col(aliases, word) is Some(
+                (schema, col_name)
+              ) {
+                push_unique(
+                  mk_symref(
+                    sp,
+                    schema.struct_name,
+                    target_pkg=schema.target_pkg(),
+                    target_member=col_name,
+                    kind="field",
+                  ),
+                )
+              }
+            } else if !followed_by_lparen {
+              after_expr_as = false
+              after_tbl_alias = false
+            }
+            ti += 1
+          }
+        }
+      }
+      continue
+    }
+    let len = part.length()
+    let mut i : Int32 = 0
+    while i < len {
+      let cu = part.code_unit_at(i).to_int()
+      if cu == 0x27 || cu == 0x22 {
+        match skip_dsl_quoted(part, i, cu) {
+          Ok(end_pos) => {
+            i = end_pos
+            after_expr_as = false
+            continue
+          }
+          Err(_) => {
+            i += 1
+            continue
+          }
+        }
+      }
+      if (cu == 0x2d && i + 1 < len && part.code_unit_at(i + 1).to_int() == 0x2d) ||
+        (cu == 0x2f && i + 1 < len && part.code_unit_at(i + 1).to_int() == 0x2f) {
+        i += 2
+        while i < len && part.code_unit_at(i).to_int() != 0x0a {
+          i += 1
+        }
+        continue
+      }
+      if cu == 0x2f && i + 1 < len && part.code_unit_at(i + 1).to_int() == 0x2a {
+        i += 2
+        while i < len {
+          if i + 1 < len &&
+            part.code_unit_at(i).to_int() == 0x2a &&
+            part.code_unit_at(i + 1).to_int() == 0x2f {
+            i += 2
+            break
+          }
+          i += 1
+        }
+        continue
+      }
+      if cu == 0x3a &&
+        i + 1 < len &&
+        is_dsl_ident_start(part.code_unit_at(i + 1).to_int()) {
+        let (_, end_pos) = read_dsl_ident_at(part, i + 1)
+        i = end_pos
+        after_tbl_alias = false
+        after_expr_as = false
+        continue
+      }
+      if cu == 0x2c {
+        after_tbl_alias = false
+        after_expr_as = false
+        i += 1
+        continue
+      }
+      if cu == 0x3b {
+        expect_tbl = false
+        after_tbl_alias = false
+        in_from_list = false
+        after_expr_as = false
+        i += 1
+        continue
+      }
+      if cu == 0x29 {
+        expect_tbl = false
+        after_tbl_alias = false
+        after_expr_as = false
+        i += 1
+        continue
+      }
+      if is_dsl_ident_start(cu) {
+        let start = i
+        let (word, end_pos) = read_dsl_ident_at(part, i)
+        let sp = tp.span_of(start, end_pos)
+        let lower = lower_ascii_str(word)
+        let next_ws = skip_dsl_ws(part, end_pos)
+        let followed_by_dot_ident = end_pos + 1 < len &&
+          part.code_unit_at(end_pos).to_int() == 0x2e &&
+          is_dsl_ident_start(part.code_unit_at(end_pos + 1).to_int())
+        let followed_by_colon = next_ws < len &&
+          part.code_unit_at(next_ws).to_int() == 0x3a &&
+          !(next_ws + 1 < len && part.code_unit_at(next_ws + 1).to_int() == 0x3a)
+        let followed_by_lparen = next_ws < len &&
+          part.code_unit_at(next_ws).to_int() == 0x28
+        if followed_by_dot_ident {
+          let col_start = end_pos + 1
+          let (col_name, col_end) = read_dsl_ident_at(part, col_start)
+          let col_sp = tp.span_of(col_start, col_end)
+          if aliases.get(lower) is Some(binding) {
+            if binding.schema is Some(schema) {
+              let tpkg = schema.target_pkg()
+              push_unique(
+                mk_symref(sp, schema.struct_name, target_pkg=tpkg, kind="type"),
+              )
+              if schema_has_col(schema, col_name) {
+                push_unique(
+                  mk_symref(
+                    col_sp,
+                    schema.struct_name,
+                    target_pkg=tpkg,
+                    target_member=col_name,
+                    kind="field",
+                  ),
+                )
+              }
+            } else if binding.subquery_meta is Some(qmeta) {
+              let qpkg = qmeta.target_pkg()
+              push_unique(
+                mk_symref(sp, qmeta.name, target_pkg=qpkg, kind="const"),
+              )
+              push_unique(
+                mk_symref(col_sp, qmeta.name, target_pkg=qpkg, kind="const"),
+              )
+            }
+          }
+          expect_tbl = false
+          after_tbl_alias = false
+          after_expr_as = false
+          i = col_end
+          continue
+        }
+        if !followed_by_colon && is_dsl_clause_kw(lower) {
+          expect_tbl = lower == "from" ||
+            lower == "join" ||
+            lower == "inner_join" ||
+            lower == "left_join" ||
+            lower == "right_join" ||
+            lower == "full_join" ||
+            lower == "cross_join"
+          after_tbl_alias = false
+          after_expr_as = false
+          i = end_pos
+          continue
+        }
+        if is_dsl_expr_kw(lower) {
+          after_expr_as = lower == "as" && !expect_tbl
+          after_tbl_alias = false
+          i = end_pos
+          continue
+        }
+        if !followed_by_colon && !followed_by_lparen && !after_expr_as {
+          if expect_tbl {
+            if tables.get(lower) is Some(schema) {
+              push_unique(
+                mk_symref(
+                  sp,
+                  schema.struct_name,
+                  target_pkg=schema.target_pkg(),
+                  kind="type",
+                ),
+              )
+            } else if queries.get(word) is Some(qmeta) {
+              push_unique(
+                mk_symref(
+                  sp,
+                  qmeta.name,
+                  target_pkg=qmeta.target_pkg(),
+                  kind="const",
+                ),
+              )
+            }
+            expect_tbl = false
+            after_tbl_alias = true
+          } else if after_tbl_alias {
+            after_tbl_alias = false
+          } else if lookup_unqualified_schema_col(aliases, word) is Some(
+            (schema, col_name)
+          ) {
+            push_unique(
+              mk_symref(
+                sp,
+                schema.struct_name,
+                target_pkg=schema.target_pkg(),
+                target_member=col_name,
+                kind="field",
+              ),
+            )
+          }
+        } else if !followed_by_colon && !followed_by_lparen {
+          after_expr_as = false
+          after_tbl_alias = false
+        }
+        i = end_pos
+        continue
+      }
+      i += 1
+    }
+  }
+  out
+}
+
+///|
+fn infer_splice_expected_tys(
+  parts : Array[@elab.TextPart],
+  aliases : Map[String, AliasBinding],
+  tables~ : Map[String, TableSchema] = Map([]),
+  queries~ : Map[String, ConstQueryInfo] = Map([]),
+) -> Array[(Int32, @elab.Ty)] {
+  let out : Array[(Int32, @elab.Ty)] = []
+  for i in 0..<(parts.length() - 1) {
+    let part = parts[i].text
+    let trimmed = part.trim_end().to_owned()
+    let upper = upper_ascii_str(trimmed)
+    if upper.has_suffix("FROM (") ||
+      upper.has_suffix("FROM(") ||
+      upper.has_suffix("JOIN (") ||
+      upper.has_suffix("JOIN(") ||
+      upper.has_suffix("UNION (") ||
+      upper.has_suffix("UNION(") ||
+      upper.has_suffix("IN (") ||
+      upper.has_suffix("IN(") ||
+      upper.has_suffix("EXISTS (") ||
+      upper.has_suffix("EXISTS(") ||
+      upper.has_suffix("VALUES (") ||
+      upper.has_suffix("VALUES(") {
+      continue
+    }
+    let probe_src = "\{part}:__splice_probe__"
+    let flat_toks = plugin_toks_to_flat(
+      probe_src,
+      lex_sql_plugin_tokens(probe_src),
+    )
+    if !flat_toks.is_empty() {
+      let last_idx = flat_toks.length() - 1
+      if infer_cmp_expected_ty_before(
+        flat_toks,
+        last_idx,
+        aliases,
+        tables~,
+        queries~,
+      ) is Some(ty) {
+        out.push((i, ty))
+      }
+    }
+  }
+  out
+}
+
+///|
+fn push_completion_item(
+  out : Array[@elab.Completion],
+  seen : Map[String, Bool],
+  label : String,
+  partial : String,
+  kind : String,
+  detail : String,
+  documentation : String,
+  base_prio : Int32,
+  replace_span : @elab.Span,
+  insert_text? : String,
+  is_snippet~ : Bool = false,
+) -> Unit {
+  guard @elab.prefix_match_rank(label, partial) is Some(mrank) else { return }
+  let dedup = "\{kind}:\{label}"
+  if seen.contains(dedup) {
+    return
+  }
+  seen[dedup] = true
+  out.push(
+    @elab.Completion::new(
+      label,
+      kind~,
+      detail~,
+      insert_text?,
+      is_snippet~,
+      documentation~,
+      sort_priority=base_prio + mrank * 5,
+      replace_span~,
+    ),
+  )
+}
+
+///|
+fn build_completions_for_ctx(
+  ctx : IdeCursorCtx,
+  active_part : @elab.TextPart,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+  aliases : Map[String, AliasBinding],
+  params : Array[String],
+  param_tys : Map[String, @elab.Ty],
+  is_select_dsl : Bool,
+  self_item_name~ : String = "",
+) -> Array[@elab.Completion] {
+  let out : Array[@elab.Completion] = []
+  let seen : Map[String, Bool] = Map([])
+  match ctx {
+    DslClause(partial~, replace_start~, replace_end~) => {
+      let rspan = active_part.span_of(replace_start, replace_end)
+      for pair in dsl_clause_catalog {
+        push_completion_item(
+          out,
+          seen,
+          pair.0,
+          partial,
+          "keyword",
+          "",
+          pair.1,
+          10,
+          rspan,
+        )
+      }
+    }
+    TableOrQuery(partial~, replace_start~, replace_end~) => {
+      let rspan = active_part.span_of(replace_start, replace_end)
+      for tname, schema in tables {
+        let cols_doc = format_table_cols_doc(schema)
+        push_completion_item(
+          out,
+          seen,
+          tname,
+          partial,
+          "struct",
+          schema.qualified_type(),
+          "`\{cols_doc}`",
+          10,
+          rspan,
+        )
+      }
+      for qname, qmeta in queries {
+        if !self_item_name.is_empty() && qname == self_item_name {
+          continue
+        }
+        let cols = find_const_query_cols(qmeta, tables, queries)
+        let detail = if is_select_const_query(qmeta, queries) ||
+          !cols.is_empty() {
+          "const Query[\{qmeta.qualified_row_type()}]"
+        } else {
+          "const"
+        }
+        let doc = if cols.is_empty() {
+          ""
+        } else {
+          "`" +
+            cols.map(fn(c) { "\{c.0}: \{format_ty_display(c.1)}" }).join(", ") +
+            "`"
+        }
+        push_completion_item(
+          out,
+          seen,
+          qname,
+          partial,
+          "constant",
+          detail,
+          doc,
+          20,
+          rspan,
+        )
+      }
+    }
+    DotMember(qualifier~, partial~, replace_start~, replace_end~) => {
+      let rspan = active_part.span_of(replace_start, replace_end)
+      let ql = lower_ascii_str(qualifier)
+      if aliases.get(ql) is Some(binding) {
+        let cols = format_alias_cols_summary(binding, tables, queries)
+        let src_label = match binding.schema {
+          Some(s) => s.qualified_type()
+          None => binding.table_name
+        }
+        for col in cols {
+          let doc = if binding.nullable {
+            "`\{src_label}.\{col.0}` *outer join*"
+          } else {
+            "`\{src_label}.\{col.0}`"
+          }
+          push_completion_item(
+            out,
+            seen,
+            col.0,
+            partial,
+            "field",
+            format_ty_display(col.1),
+            doc,
+            5,
+            rspan,
+          )
+        }
+      }
+    }
+    Param(partial~, replace_start~, replace_end~, expected_ty~) => {
+      let rspan = active_part.span_of(replace_start, replace_end)
+      for pname in params {
+        let pty_opt = param_tys.get(pname)
+        let (pty_str, compat) = match pty_opt {
+          Some(t) if !is_sql_value_ty(t) =>
+            (format_ty_display(t), types_compatible_for_rank(t, expected_ty))
+          _ => ("", false)
+        }
+        let prio = if compat { 3 } else { 5 }
+        push_completion_item(
+          out,
+          seen,
+          pname,
+          partial,
+          "variable",
+          pty_str,
+          "",
+          prio,
+          rspan,
+        )
+      }
+      if out.is_empty() && expected_ty is Some(ty) {
+        let hint_name = if partial.is_empty() { "value" } else { partial }
+        push_completion_item(
+          out,
+          seen,
+          hint_name,
+          partial,
+          "variable",
+          format_ty_display(ty),
+          "",
+          8,
+          rspan,
+        )
+      }
+    }
+    Expr(partial~, replace_start~, replace_end~, clause~, expected_ty~) => {
+      let rspan = active_part.span_of(replace_start, replace_end)
+      let explicit_tables : Map[String, Bool] = Map([])
+      for al_key, binding in aliases {
+        let tkey = lower_ascii_str(binding.table_name)
+        if !tkey.is_empty() && al_key != tkey {
+          explicit_tables[tkey] = true
+        }
+      }
+      let seen_aliases : Map[String, Bool] = Map([])
+      for al_key, binding in aliases {
+        if seen_aliases.contains(al_key) {
+          continue
+        }
+        seen_aliases[al_key] = true
+        let tkey = lower_ascii_str(binding.table_name)
+        if binding.schema is Some(_) &&
+          al_key == tkey &&
+          explicit_tables.contains(tkey) {
+          continue
+        }
+        let cols = format_alias_cols_summary(binding, tables, queries)
+        for col in cols {
+          let compat = types_compatible_for_rank(col.1, expected_ty)
+          let prio = if compat { 5 } else { 15 }
+          let doc = if binding.nullable {
+            "`\{al_key}.\{col.0}` *outer join*"
+          } else {
+            "`\{al_key}.\{col.0}`"
+          }
+          push_completion_item(
+            out,
+            seen,
+            col.0,
+            partial,
+            "field",
+            format_ty_display(col.1),
+            doc,
+            prio,
+            rspan,
+          )
+        }
+        push_completion_item(
+          out,
+          seen,
+          al_key,
+          partial,
+          "variable",
+          "alias → \{binding.table_name}",
+          "",
+          18,
+          rspan,
+        )
+      }
+      for f in sql_func_catalog {
+        if f.is_agg && clause == "WHERE" {
+          continue
+        }
+        let insert_name = if is_select_dsl {
+          lower_ascii_str(f.name)
+        } else {
+          f.name
+        }
+        let (snippet, is_snip) = if f.name == "COUNT" {
+          if is_select_dsl { ("count($0)", true) } else { ("COUNT(*)", false) }
+        } else {
+          ("\{insert_name}($0)", true)
+        }
+        push_completion_item(
+          out,
+          seen,
+          insert_name,
+          partial,
+          "function",
+          f.signature,
+          f.summary,
+          30,
+          rspan,
+          insert_text=snippet,
+          is_snippet=is_snip,
+        )
+      }
+      if is_select_dsl {
+        for pair in dsl_clause_catalog {
+          push_completion_item(
+            out,
+            seen,
+            pair.0,
+            partial,
+            "keyword",
+            "",
+            pair.1,
+            40,
+            rspan,
+          )
+        }
+      } else {
+        for pair in sql_completion_keywords {
+          push_completion_item(
+            out,
+            seen,
+            pair.0,
+            partial,
+            "keyword",
+            "",
+            pair.1,
+            40,
+            rspan,
+          )
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+fn lookup_word_hover_fallback(
+  part : @elab.TextPart,
+  offset : Int32,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+  aliases : Map[String, AliasBinding],
+  param_tys : Map[String, @elab.Ty],
+  is_select_dsl : Bool,
+) -> @elab.HoverTip? {
+  let src = part.text
+  let len = src.length()
+  if len == 0 {
+    return None
+  }
+  let mut cursor = if offset >= len { len - 1 } else { offset }
+  if cursor < 0 {
+    return None
+  }
+  if !is_dsl_ident_cont(src.code_unit_at(cursor).to_int()) {
+    if cursor > 0 && is_dsl_ident_cont(src.code_unit_at(cursor - 1).to_int()) {
+      cursor -= 1
+    } else {
+      return None
+    }
+  }
+  let prefix = @elab.ident_prefix_at(src, cursor)
+  let start = prefix.start
+  let mut end = cursor
+  while end < len && is_dsl_ident_cont(src.code_unit_at(end).to_int()) {
+    end += 1
+  }
+  if end <= start {
+    return None
+  }
+  let word = src.clamped_view(start~, end~).to_owned()
+  let sp = part.span_of(start, end)
+  let lower = lower_ascii_str(word)
+  let upper = upper_ascii_str(word)
+  if start > 0 && src.code_unit_at(start - 1).to_int() == 0x3a {
+    let md = format_param_hover(word, param_tys.get(word))
+    return Some(mk_hover(part.span_of(start - 1, end), md))
+  }
+  if start > 1 && src.code_unit_at(start - 1).to_int() == 0x2e {
+    let mut qs = start - 1
+    while qs > 0 && is_dsl_ident_cont(src.code_unit_at(qs - 1).to_int()) {
+      qs -= 1
+    }
+    let qual = src.clamped_view(start=qs, end=start - 1).to_owned()
+    if aliases.get(lower_ascii_str(qual)) is Some(binding) {
+      if lookup_col_on_binding(binding, word, tables~, queries~) is Some(
+        (tname, ty)
+      ) {
+        let md = format_column_hover(word, ty, tname, nullable=binding.nullable)
+        return Some(mk_hover(sp, md))
+      }
+    }
+  }
+  if lookup_sql_func_doc(word) is Some(f) {
+    let md = "```sql\n\{f.signature}\n```\n\{f.summary}"
+    return Some(mk_hover(sp, md))
+  }
+  if tables.get(lower) is Some(schema) {
+    return Some(mk_hover(sp, format_table_hover(word, schema)))
+  }
+  if queries.get(word) is Some(qmeta) {
+    return Some(mk_hover(sp, format_const_query_hover(qmeta, tables, queries)))
+  }
+  if aliases.get(lower) is Some(binding) {
+    return Some(
+      mk_hover(sp, format_alias_hover(word, binding, tables, queries)),
+    )
+  }
+  if lookup_unqualified_col(aliases, word, [], None, tables~, queries~) is Some(
+    (tbl, ty, is_null)
+  ) {
+    return Some(
+      mk_hover(sp, format_column_hover(word, ty, tbl, nullable=is_null)),
+    )
+  }
+  if is_select_dsl {
+    for pair in dsl_clause_catalog {
+      if pair.0 == lower {
+        return Some(mk_hover(sp, format_clause_hover(pair.0, "")))
+      }
+    }
+  }
+  if lookup_sql_keyword_doc(upper) is Some((snippet, doc)) {
+    let md = "```sql\n\{snippet}\n```\n\{doc}"
+    return Some(mk_hover(sp, md))
+  }
+  None
+}
+
+///|
+fn is_select_const_query(
+  info : ConstQueryInfo,
+  queries : Map[String, ConstQueryInfo],
+) -> Bool {
+  if info.is_select_dsl {
+    return true
+  }
+  match expand_const_item_to_sql(info, queries, [info.name], 0) {
+    Ok(sql_text) => {
+      let trimmed = upper_ascii_str(sql_text.trim().to_owned())
+      trimmed.has_prefix("SELECT") || trimmed.has_prefix("WITH")
+    }
+    Err(_) => false
+  }
+}
+
+///|
+fn build_splice_query_completions(
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+  prefix : String,
+  self_item_name~ : String = "",
+) -> Array[@elab.Completion] {
+  let out : Array[@elab.Completion] = []
+  for qname, qmeta in queries {
+    if !self_item_name.is_empty() && qname == self_item_name {
+      continue
+    }
+    if !is_select_const_query(qmeta, queries) {
+      continue
+    }
+    guard @elab.prefix_match_rank(qname, prefix) is Some(mrank) else {
+      continue
+    }
+    let cols = find_const_query_cols(qmeta, tables, queries)
+    let detail = "const Query[\{qmeta.qualified_row_type()}]"
+    let doc = if cols.is_empty() {
+      ""
+    } else {
+      "`" + cols.map(fn(c) { "\{c.0}: \{format_ty_display(c.1)}" }).join(", ") +
+        "`"
+    }
+    out.push(
+      @elab.Completion::new(
+        qname,
+        kind="constant",
+        detail~,
+        documentation=doc,
+        sort_priority=10 + mrank * 5,
+      ),
+    )
+  }
+  out
+}
+
+///|
+fn handle_attr_ide(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  let schema = if site.name == "table" {
+    table_attr_schema()
+  } else {
+    from_row_attr_schema()
+  }
+  schema.ide(ctx, site).with_embedded_language("sql")
+}
+
+///|
+fn infer_stmt_hover_types(
+  stmt : @ast.Statement,
+  tables : Map[String, TableSchema],
+) -> (Map[String, @elab.Ty], Array[(String, @elab.Ty)]) {
+  let empty_ctes : Map[String, Array[(String, @elab.Ty)]] = Map([])
+  let pc = ParamCollector::new()
+  match stmt {
+    Select(sel) => {
+      let cols = match infer_select_cols(sel, tables, empty_ctes) {
+        Ok(cs) => cs
+        Err(_) => []
+      }
+      ignore(rewrite_select_params(sel, tables, empty_ctes, pc))
+      (pc.inferred_tys, cols)
+    }
+    Insert(ins) =>
+      match collect_scope(ins.table, tables, empty_ctes, false) {
+        Ok(scope) => {
+          for row in ins.values {
+            for i, expr in row {
+              let hint_ty : @elab.Ty? = if i < ins.columns.length() {
+                match find_col_in_scope(scope, None, ins.columns[i]) {
+                  Ok(t) => Some(t)
+                  Err(_) => None
+                }
+              } else {
+                None
+              }
+              ignore(
+                rewrite_expr_params(
+                  expr,
+                  hint_ty,
+                  scope,
+                  tables,
+                  empty_ctes,
+                  false,
+                  pc,
+                ),
+              )
+            }
+          }
+          let cols = if ins.returning.is_empty() {
+            []
+          } else {
+            match infer_returning_cols(
+              ins.returning,
+              scope,
+              tables,
+              empty_ctes,
+            ) {
+              Ok(cs) => cs
+              Err(_) => []
+            }
+          }
+          for it in ins.returning {
+            ignore(
+              rewrite_expr_params(
+                it.expr,
+                None,
+                scope,
+                tables,
+                empty_ctes,
+                false,
+                pc,
+              ),
+            )
+          }
+          (pc.inferred_tys, cols)
+        }
+        Err(_) => (Map([]), [])
+      }
+    Update(upd) =>
+      match collect_scope(upd.table, tables, empty_ctes, false) {
+        Ok(scope) => {
+          for pair in upd.assignments {
+            let (col, expr) = pair
+            let hint_ty : @elab.Ty? = match find_col_in_scope(
+              scope,
+              None,
+              col,
+            ) {
+              Ok(t) => Some(t)
+              Err(_) => None
+            }
+            ignore(
+              rewrite_expr_params(
+                expr,
+                hint_ty,
+                scope,
+                tables,
+                empty_ctes,
+                false,
+                pc,
+              ),
+            )
+          }
+          if upd.where_ is Some(w) {
+            ignore(
+              rewrite_expr_params(
+                w,
+                None,
+                scope,
+                tables,
+                empty_ctes,
+                false,
+                pc,
+              ),
+            )
+          }
+          let cols = if upd.returning.is_empty() {
+            []
+          } else {
+            match infer_returning_cols(
+              upd.returning,
+              scope,
+              tables,
+              empty_ctes,
+            ) {
+              Ok(cs) => cs
+              Err(_) => []
+            }
+          }
+          for it in upd.returning {
+            ignore(
+              rewrite_expr_params(
+                it.expr,
+                None,
+                scope,
+                tables,
+                empty_ctes,
+                false,
+                pc,
+              ),
+            )
+          }
+          (pc.inferred_tys, cols)
+        }
+        Err(_) => (Map([]), [])
+      }
+    Delete(del) =>
+      match collect_scope(del.table, tables, empty_ctes, false) {
+        Ok(scope) => {
+          if del.where_ is Some(w) {
+            ignore(
+              rewrite_expr_params(
+                w,
+                None,
+                scope,
+                tables,
+                empty_ctes,
+                false,
+                pc,
+              ),
+            )
+          }
+          let cols = if del.returning.is_empty() {
+            []
+          } else {
+            match infer_returning_cols(
+              del.returning,
+              scope,
+              tables,
+              empty_ctes,
+            ) {
+              Ok(cs) => cs
+              Err(_) => []
+            }
+          }
+          for it in del.returning {
+            ignore(
+              rewrite_expr_params(
+                it.expr,
+                None,
+                scope,
+                tables,
+                empty_ctes,
+                false,
+                pc,
+              ),
+            )
+          }
+          (pc.inferred_tys, cols)
+        }
+        Err(_) => (Map([]), [])
+      }
+  }
+}
+
+///|
+fn infer_param_tys_tolerant(
+  flat_toks : Array[(String, String, Int32, Int32)],
+  aliases : Map[String, AliasBinding],
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+) -> Map[String, @elab.Ty] {
+  let out : Map[String, @elab.Ty] = Map([])
+  for i in 0..<flat_toks.length() {
+    if flat_toks[i].0 == "param" {
+      let pname = flat_toks[i].1
+      if !out.contains(pname) {
+        if infer_cmp_expected_ty_before(
+          flat_toks,
+          i,
+          aliases,
+          tables~,
+          queries~,
+        ) is Some(ty) {
+          out[pname] = ty
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+fn infer_ide_sql_hover_types(
+  parts : Array[@elab.TextPart],
+  arg_names : Array[String],
+  is_select_dsl : Bool,
+  tables : Map[String, TableSchema],
+  queries : Map[String, ConstQueryInfo],
+  self_item_name : String,
+) -> (Map[String, @elab.Ty], Array[(String, @elab.Ty)], String)? {
+  let visited = if self_item_name.is_empty() { [] } else { [self_item_name] }
+  let sql_text = if is_select_dsl {
+    match translate_select_dsl_parts(parts, arg_names, queries, visited, 0) {
+      Ok(s) => s
+      Err(_) => return None
+    }
+  } else {
+    match expand_query_text(parts, arg_names, queries, visited, 0) {
+      Ok(s) => s
+      Err(_) => return None
+    }
+  }
+  let stmt = @ast.parse_statement(sql_text) catch {
+    _ => return None
+  }
+  let (param_tys, ret_cols) = infer_stmt_hover_types(stmt, tables)
+  let compiled = if is_select_dsl {
+    @ast.render_statement(stmt, Postgres).sql
+  } else {
+    ""
+  }
+  Some((param_tys, ret_cols, compiled))
+}
+
+///|
+fn find_dsl_splice_span(part : @elab.TextPart, qname : String) -> @elab.Span {
+  let raw_body = part.text
+  let len = raw_body.length()
+  let mut i : Int32 = 0
+  let mut fallback : (Int32, Int32)? = None
+  while i < len {
+    let cu = raw_body.code_unit_at(i).to_int()
+    if cu == 0x27 || cu == 0x22 {
+      match skip_dsl_quoted(raw_body, i, cu) {
+        Ok(end_pos) => {
+          i = end_pos
+          continue
+        }
+        Err(_) => {
+          i += 1
+          continue
+        }
+      }
+    }
+    if (cu == 0x2d && i + 1 < len && raw_body.code_unit_at(i + 1).to_int() == 0x2d) ||
+      (cu == 0x2f && i + 1 < len && raw_body.code_unit_at(i + 1).to_int() == 0x2f) {
+      i += 2
+      while i < len && raw_body.code_unit_at(i).to_int() != 0x0a {
+        i += 1
+      }
+      continue
+    }
+    if cu == 0x2f && i + 1 < len && raw_body.code_unit_at(i + 1).to_int() == 0x2a {
+      i += 2
+      while i < len {
+        if i + 1 < len &&
+          raw_body.code_unit_at(i).to_int() == 0x2a &&
+          raw_body.code_unit_at(i + 1).to_int() == 0x2f {
+          i += 2
+          break
+        }
+        i += 1
+      }
+      continue
+    }
+    if is_dsl_ident_start(cu) {
+      let start = i
+      let (w, end_pos) = read_dsl_ident_at(raw_body, i)
+      if w == qname {
+        if start >= 2 &&
+          raw_body.code_unit_at(start - 2).to_int() == 0x5c &&
+          raw_body.code_unit_at(start - 1).to_int() == 0x7b {
+          return part.span_of(start, end_pos)
+        }
+        if fallback is None {
+          fallback = Some((start, end_pos))
+        }
+      }
+      i = end_pos
+      continue
+    }
+    i += 1
+  }
+  match fallback {
+    Some((s, e)) => part.span_of(s, e)
+    None => if len > 0 { part.span_of(0, 1) } else { part.span_of(0, 0) }
+  }
+}
+
+///|
+fn raw_splice_boundary_span(
+  parts : Array[@elab.TextPart],
+  splice_idx : Int32,
+  fallback_part_idx : Int32,
+) -> @elab.Span {
+  let p_idx = if splice_idx >= 0 && splice_idx < parts.length() {
+    splice_idx
+  } else {
+    fallback_part_idx
+  }
+  if p_idx >= 0 && p_idx < parts.length() {
+    let tp = parts[p_idx]
+    let part = tp.text
+    let plen = part.length()
+    if plen > 0 {
+      let hs = if plen >= 2 &&
+        part.code_unit_at(plen - 1).to_int() >= 0xdc00 &&
+        part.code_unit_at(plen - 1).to_int() <= 0xdfff &&
+        part.code_unit_at(plen - 2).to_int() >= 0xd800 &&
+        part.code_unit_at(plen - 2).to_int() <= 0xdbff {
+        plen - 2
+      } else {
+        plen - 1
+      }
+      return tp.span_of(hs, plen)
+    }
+    if p_idx + 1 < parts.length() && parts[p_idx + 1].text.length() > 0 {
+      let next_tp = parts[p_idx + 1]
+      let next_part = next_tp.text
+      let he = if next_part.length() >= 2 &&
+        next_part.code_unit_at(0).to_int() >= 0xd800 &&
+        next_part.code_unit_at(0).to_int() <= 0xdbff &&
+        next_part.code_unit_at(1).to_int() >= 0xdc00 &&
+        next_part.code_unit_at(1).to_int() <= 0xdfff {
+        2
+      } else {
+        1
+      }
+      return next_tp.span_of(0, he)
+    }
+  }
+  @elab.Span::empty()
+}
+
+///|
+fn dsl_tokens_to_flat(toks : Array[DslTok]) -> Array[(
+  String,
+  String,
+  Int32,
+  Int32,
+)] {
+  toks.map(
+    fn(t) {
+      let tag = match t.kind {
+        Ident => "ident"
+        NamedParam => "param"
+        ColonHole => "colon"
+        Dot => "punct"
+        Str => "str"
+        Number => "num"
+        _ => "punct"
+      }
+      (tag, t.text, t.start, t.end)
+    },
+  )
+}
+
+///|
+fn extract_ide_expected_row_fields(
+  ctx : @elab.IdeCtx,
+  expected_ty : @elab.Ty?,
+) -> (Array[@elab.FieldView], String?) {
+  match expected_ty {
+    Some(Named(tref, args)) if tref.name == "Query" && args.length() == 1 =>
+      match ctx.inspect_adt(args[0]) {
+        Struct(sv) => (sv.fields, Some(sv.name))
+        _ => ([], None)
+      }
+    _ => ([], None)
+  }
+}
+
+///|
+fn handle_sql_ide(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  if site.site_kind == "attr" ||
+    site.name == "table" ||
+    site.name == "from_row" {
+    return handle_attr_ide(ctx, site)
+  }
+  let is_select_dsl = site.name == "select"
+  let own_pkg = ctx.pkg_name()
+  let decls = ctx.pkg_decls()
+  let tables = build_table_schemas(decls, own_pkg~)
+  let queries = build_const_queries(decls, own_pkg~)
+  let arg_names = if !site.splices.is_empty() {
+    site.splices.map(fn(s) { s.raw })
+  } else {
+    site.args.map(fn(a) { a.raw })
+  }
+  let self_item_name = match site.target_decl {
+    Some(d) => d.name()
+    None => ""
+  }
+  let base = @elab.IdeOut::empty().with_embedded_language("sql")
+  if is_select_dsl {
+    let raw_part : @elab.TextPart = if !site.parts.is_empty() {
+      site.parts[0]
+    } else {
+      { site_id: -1, part_idx: -1, text: site.raw_body, span: site.span, }
+    }
+    let raw_body = raw_part.text
+    let parsed = parse_select_dsl_tolerant(raw_body, tables, queries)
+    let sym_refs = collect_query_symbol_refs(
+      [raw_part],
+      arg_names,
+      true,
+      tables,
+      queries,
+      parsed.aliases,
+    )
+    match site.query {
+      Complete(..) => {
+        let param_tys = match infer_ide_sql_hover_types(
+          [raw_part],
+          arg_names,
+          true,
+          tables,
+          queries,
+          self_item_name,
+        ) {
+          Some((ptys, _, _)) => ptys
+          None =>
+            infer_param_tys_tolerant(
+              dsl_tokens_to_flat(parsed.tokens),
+              parsed.aliases,
+              tables,
+              queries,
+            )
+        }
+        let cursor_ctx = classify_dsl_cursor(
+          parsed,
+          site.cursor_offset,
+          tables~,
+          queries~,
+        )
+        let items = build_completions_for_ctx(
+          cursor_ctx,
+          raw_part,
+          tables,
+          queries,
+          parsed.aliases,
+          parsed.params,
+          param_tys,
+          true,
+          self_item_name~,
+        )
+        base.with_completions(items).with_symbol_refs(sym_refs)
+      }
+      Hover => {
+        let (
+          param_tys,
+          ret_cols,
+          compiled_sql,
+        ) = match infer_ide_sql_hover_types(
+          [raw_part],
+          arg_names,
+          true,
+          tables,
+          queries,
+          self_item_name,
+        ) {
+          Some(triple) => triple
+          None =>
+            (
+              infer_param_tys_tolerant(
+                dsl_tokens_to_flat(parsed.tokens),
+                parsed.aliases,
+                tables,
+                queries,
+              ),
+              [],
+              "",
+            )
+        }
+        let analysis = analyze_select_dsl_lsp(
+          raw_part,
+          compiled_sql,
+          tables,
+          queries,
+          parsed.aliases,
+          param_tys,
+          ret_cols,
+        )
+        let hits = @elab.filter_hovers_at(
+          analysis.hovers,
+          site.cursor_offset,
+          origin=raw_part.span.origin,
+        )
+        if !hits.is_empty() {
+          base.with_hovers(hits).with_symbol_refs(sym_refs)
+        } else {
+          match lookup_word_hover_fallback(
+            raw_part,
+            site.cursor_offset,
+            tables,
+            queries,
+            parsed.aliases,
+            param_tys,
+            true,
+          ) {
+            Some(h) => base.with_hovers([h]).with_symbol_refs(sym_refs)
+            None => base.with_symbol_refs(sym_refs)
+          }
+        }
+      }
+      Definition => base.with_symbol_refs(sym_refs)
+      SemanticTokens => {
+        let analysis = analyze_select_dsl_lsp(
+          raw_part,
+          "",
+          tables,
+          queries,
+          parsed.aliases,
+          Map([]),
+          [],
+        )
+        base.with_semantic_tokens(analysis.tokens).with_symbol_refs(sym_refs)
+      }
+      SpliceComplete(splice_idx~, ..) => {
+        let prefix = if splice_idx >= 0 && splice_idx < arg_names.length() {
+          arg_names[splice_idx].trim().to_owned()
+        } else {
+          ""
+        }
+        base.with_completions(
+          build_splice_query_completions(
+            tables,
+            queries,
+            prefix,
+            self_item_name~,
+          ),
+        )
+      }
+      SpliceHover(splice_idx~) =>
+        if splice_idx >= 0 && splice_idx < arg_names.length() {
+          let qname = arg_names[splice_idx].trim().to_owned()
+          if queries.get(qname) is Some(qmeta) {
+            let md = format_const_query_hover(qmeta, tables, queries)
+            let hsp = find_dsl_splice_span(raw_part, qname)
+            base.with_hovers([mk_hover(hsp, md)])
+          } else {
+            base
+          }
+        } else {
+          base
+        }
+    }
+  } else {
+    // Raw SQL tags: `sql`, `pg`, `sqlite`, `mysql`
+    let parts = site.parts
+    let (expected_fields, expected_inner_ty) = extract_ide_expected_row_fields(
+      ctx,
+      site.expected_ty,
+    )
+    let (full_sql, part_starts) = join_parts_with_placeholders(
+      parts,
+      arg_names.length(),
+    )
+    let active_part_idx = if site.cursor_part_idx >= 0 &&
+      site.cursor_part_idx < parts.length() {
+      site.cursor_part_idx
+    } else {
+      0
+    }
+    let active_base = if active_part_idx < part_starts.length() {
+      part_starts[active_part_idx]
+    } else {
+      0
+    }
+    let active_part : @elab.TextPart = if active_part_idx < parts.length() {
+      parts[active_part_idx]
+    } else {
+      { site_id: -1, part_idx: active_part_idx, text: "", span: site.span, }
+    }
+    let full_cursor = active_base + site.cursor_offset
+    let (cursor_ctx, aliases, params, flat_toks) = classify_sql_cursor(
+      full_sql,
+      parts,
+      arg_names,
+      full_cursor,
+      tables,
+      queries,
+    )
+    let sym_refs = collect_query_symbol_refs(
+      parts,
+      arg_names,
+      false,
+      tables,
+      queries,
+      aliases,
+    )
+    let splice_tys = infer_splice_expected_tys(
+      parts,
+      aliases,
+      tables~,
+      queries~,
+    )
+    let resp = base.with_symbol_refs(sym_refs).with_splice_expected_tys(
+      splice_tys,
+    )
+    let local_ctx : IdeCursorCtx = match cursor_ctx {
+      TableOrQuery(partial~, replace_start~, replace_end~) =>
+        TableOrQuery(
+          partial~,
+          replace_start=replace_start - active_base,
+          replace_end=replace_end - active_base,
+        )
+      DotMember(qualifier~, partial~, replace_start~, replace_end~) =>
+        DotMember(
+          qualifier~,
+          partial~,
+          replace_start=replace_start - active_base,
+          replace_end=replace_end - active_base,
+        )
+      Param(partial~, replace_start~, replace_end~, expected_ty~) =>
+        Param(
+          partial~,
+          replace_start=replace_start - active_base,
+          replace_end=replace_end - active_base,
+          expected_ty~,
+        )
+      Expr(partial~, replace_start~, replace_end~, clause~, expected_ty~) =>
+        Expr(
+          partial~,
+          replace_start=replace_start - active_base,
+          replace_end=replace_end - active_base,
+          clause~,
+          expected_ty~,
+        )
+      other => other
+    }
+    match site.query {
+      Complete(..) => {
+        let param_tys = match infer_ide_sql_hover_types(
+          parts,
+          arg_names,
+          false,
+          tables,
+          queries,
+          self_item_name,
+        ) {
+          Some((ptys, _, _)) => ptys
+          None => infer_param_tys_tolerant(flat_toks, aliases, tables, queries)
+        }
+        let items = build_completions_for_ctx(
+          local_ctx,
+          active_part,
+          tables,
+          queries,
+          aliases,
+          params,
+          param_tys,
+          false,
+          self_item_name~,
+        )
+        resp.with_completions(items)
+      }
+      Hover => {
+        let (param_tys, ret_cols, _) = match infer_ide_sql_hover_types(
+          parts,
+          arg_names,
+          false,
+          tables,
+          queries,
+          self_item_name,
+        ) {
+          Some(triple) => triple
+          None =>
+            (
+              infer_param_tys_tolerant(flat_toks, aliases, tables, queries),
+              [],
+              "",
+            )
+        }
+        let analysis = analyze_sql_parts_lsp(
+          parts,
+          tables,
+          aliases,
+          param_tys,
+          expected_fields,
+          expected_inner_ty,
+          ret_cols,
+          queries~,
+        )
+        let hits = @elab.filter_hovers_at(
+          analysis.hovers,
+          site.cursor_offset,
+          origin=active_part.span.origin,
+        )
+        if !hits.is_empty() {
+          resp.with_hovers(hits)
+        } else if active_part_idx < parts.length() {
+          match lookup_word_hover_fallback(
+            parts[active_part_idx],
+            site.cursor_offset,
+            tables,
+            queries,
+            aliases,
+            param_tys,
+            false,
+          ) {
+            Some(h) => resp.with_hovers([h])
+            None => resp
+          }
+        } else {
+          resp
+        }
+      }
+      Definition => resp
+      SemanticTokens => {
+        let analysis = analyze_sql_parts_lsp(
+          parts,
+          tables,
+          aliases,
+          Map([]),
+          expected_fields,
+          expected_inner_ty,
+          [],
+          queries~,
+        )
+        resp.with_semantic_tokens(analysis.tokens)
+      }
+      SpliceComplete(splice_idx~, ..) => {
+        let prefix = if splice_idx >= 0 && splice_idx < arg_names.length() {
+          arg_names[splice_idx].trim().to_owned()
+        } else {
+          ""
+        }
+        resp.with_completions(
+          build_splice_query_completions(
+            tables,
+            queries,
+            prefix,
+            self_item_name~,
+          ),
+        )
+      }
+      SpliceHover(splice_idx~) =>
+        if splice_idx >= 0 && splice_idx < arg_names.length() {
+          let qname = arg_names[splice_idx].trim().to_owned()
+          if queries.get(qname) is Some(qmeta) {
+            let md = format_const_query_hover(qmeta, tables, queries)
+            let hsp = raw_splice_boundary_span(
+              parts,
+              splice_idx,
+              active_part_idx,
+            )
+            resp.with_hovers([mk_hover(hsp, md)])
+          } else {
+            resp
+          }
+        } else {
+          resp
+        }
+    }
+  }
+}
+
+///|
+#graft.ide_elab("table")
+pub fn ide_table(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  handle_attr_ide(ctx, site)
+}
+
+///|
+#graft.ide_elab("from_row")
+pub fn ide_from_row(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  handle_attr_ide(ctx, site)
+}
+
+///|
+#graft.ide_elab("select")
+pub fn ide_select(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  handle_sql_ide(ctx, site)
+}
+
+///|
+#graft.ide_elab("sql")
+pub fn ide_sql(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  handle_sql_ide(ctx, site)
+}
+
+///|
+#graft.ide_elab("pg")
+pub fn ide_pg(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  handle_sql_ide(ctx, site)
+}
+
+///|
+#graft.ide_elab("sqlite")
+pub fn ide_sqlite(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  handle_sql_ide(ctx, site)
+}
+
+///|
+#graft.ide_elab("mysql")
+pub fn ide_mysql(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  handle_sql_ide(ctx, site)
+}

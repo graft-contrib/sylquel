@@ -1,0 +1,116 @@
+///|
+/// Unary SQL operator.
+#derive(Eq, Debug)
+pub(all) enum UnaryOp {
+  Neg
+  Not
+}
+
+///|
+/// Binary SQL operator.
+#derive(Eq, Debug)
+pub(all) enum BinaryOp {
+  Eq
+  Ne
+  Lt
+  Le
+  Gt
+  Ge
+  And
+  Or
+  Add
+  Sub
+  Mul
+  Div
+  Mod
+  Concat
+}
+
+///|
+/// Sort direction for `ORDER BY`.
+#derive(Eq, Debug)
+pub(all) enum OrderDir {
+  Asc
+  Desc
+}
+
+///|
+/// Null ordering clause for `ORDER BY`.
+#derive(Eq, Debug)
+pub(all) enum NullsOrder {
+  NullsFirst
+  NullsLast
+}
+
+///|
+/// A single `ORDER BY` item.
+#derive(Eq, Debug)
+pub(all) struct OrderItem {
+  expr : SqlExpr
+  dir : OrderDir
+  nulls : NullsOrder?
+}
+
+///|
+/// Constructs an `OrderItem`.
+pub fn OrderItem::new(
+  expr : SqlExpr,
+  dir~ : OrderDir = Asc,
+  nulls? : NullsOrder,
+) -> OrderItem {
+  { expr, dir, nulls, }
+}
+
+///|
+fn binary_op_info(op : BinaryOp) -> #(sql : String, prec : Int32) {
+  match op {
+    Or => #(sql = "OR", prec = 1)
+    And => #(sql = "AND", prec = 2)
+    Eq => #(sql = "=", prec = 3)
+    Ne => #(sql = "<>", prec = 3)
+    Lt => #(sql = "<", prec = 3)
+    Le => #(sql = "<=", prec = 3)
+    Gt => #(sql = ">", prec = 3)
+    Ge => #(sql = ">=", prec = 3)
+    Add => #(sql = "+", prec = 4)
+    Sub => #(sql = "-", prec = 4)
+    Concat => #(sql = "||", prec = 4)
+    Mul => #(sql = "*", prec = 5)
+    Div => #(sql = "/", prec = 5)
+    Mod => #(sql = "%", prec = 5)
+  }
+}
+
+///|
+/// SQL expression AST node.
+#derive(Eq, Debug)
+pub(all) enum SqlExpr {
+  Column(table~ : String?, name~ : String)
+  Param(SqlValue)
+  Placeholder(Int32)
+  NamedParam(String)
+  Literal(SqlValue)
+  Star(table~ : String?)
+  Unary(UnaryOp, SqlExpr)
+  Binary(SqlExpr, BinaryOp, SqlExpr)
+  IsNull(SqlExpr, negated~ : Bool)
+  InList(SqlExpr, Array[SqlExpr], negated~ : Bool)
+  InSubquery(SqlExpr, SelectStmt, negated~ : Bool)
+  Between(SqlExpr, SqlExpr, SqlExpr, negated~ : Bool)
+  Like(SqlExpr, SqlExpr, negated~ : Bool, case_insensitive~ : Bool)
+  Case(
+    operand~ : SqlExpr?,
+    branches~ : Array[(SqlExpr, SqlExpr)],
+    else_~ : SqlExpr?,
+  )
+  Func(name~ : String, args~ : Array[SqlExpr], distinct~ : Bool)
+  Cast(SqlExpr, String)
+  Subquery(SelectStmt)
+  Exists(SelectStmt, negated~ : Bool)
+  Window(
+    func~ : SqlExpr,
+    partition_by~ : Array[SqlExpr],
+    order_by~ : Array[OrderItem],
+  )
+  Raw(String)
+}
